@@ -353,6 +353,91 @@ def get_ffmpeg_path(force_av1=False, prefer_stable=True):
     return "ffmpeg"
 
 
+# --- Mensajes de error amigables (nunca mostrar el error crudo) ---
+UNKNOWN_ERROR_MSG = "Error desconocido, se ha notificado y estamos trabajando en él."
+
+_FRIENDLY_ERRORS = [
+    (r"sign in to confirm|not a bot|confirm you.?re not a bot|bot block",
+     "La plataforma está bloqueando la descarga por protección anti-bot. Espera unos minutos o prueba con otra red (datos móviles en vez de WiFi)."),
+    (r"login required|log in|requires? authentication|cookies|private video|this video is private|members.only|join this channel|premium|subscriber",
+     "Este video requiere iniciar sesión o es privado, por lo que no se puede descargar sin una cuenta con acceso."),
+    (r"age.restricted|confirm your age|inappropriate for some users",
+     "Este video tiene restricción de edad y requiere una cuenta verificada para verlo."),
+    (r"not available in your country|geo|blocked in your country|unavailable in your region",
+     "Este video no está disponible en tu país o región."),
+    (r"copyright|removed by|has been removed|terminated|account.*terminat|violates|strike",
+     "Este video fue eliminado o bloqueado por derechos de autor o por la plataforma."),
+    (r"video unavailable|this video is unavailable|no longer available|does not exist|not found|404|deleted|page isn.t available|content isn.t available|this content isn.t available|broken link|may have been removed",
+     "Este video ya no está disponible: puede haber sido eliminado, ser privado o el enlace ya no es válido."),
+    (r"unsupported url|no suitable extractor|is not a valid url|invalid url",
+     "Ese enlace no es compatible. Revisa que sea el enlace directo al video e inténtalo de nuevo."),
+    (r"requested format is not available|format.*not available|no video formats|no formats found|only images are available",
+     "La calidad elegida ya no está disponible para este video. Vuelve a buscarlo y elige otra calidad."),
+    (r"http error 429|too many requests|rate.?limit",
+     "La plataforma está limitando las descargas por exceso de solicitudes. Espera unos minutos e inténtalo de nuevo."),
+    (r"http error 403|forbidden",
+     "La plataforma rechazó la descarga (acceso denegado). Espera unos minutos o prueba con otra red."),
+    (r"http error 5\d\d|server error|bad gateway|service unavailable",
+     "La plataforma está teniendo problemas en sus servidores. Inténtalo de nuevo en unos minutos."),
+    (r"timed out|timeout|connection|network|name or service not known|getaddrinfo|ssl|certificate|eof occurred|remote end closed|unable to download.*(webpage|api)|urlopen error",
+     "Hubo un problema de conexión. Revisa tu internet e inténtalo de nuevo."),
+    (r"ffmpeg|merging|postprocessing|conversion failed|invalid data found",
+     "El video se descargó pero falló al procesarlo. Prueba con otra calidad."),
+    (r"no space|disk full|permission denied|read.only|errno 28|errno 13",
+     "No se pudo guardar el archivo: revisa el espacio libre y los permisos de la carpeta de descargas."),
+    (r"live event|is live|premieres in|will begin in|upcoming",
+     "Este video es una transmisión en vivo o un estreno que aún no comienza, por lo que no se puede descargar todavía."),
+]
+
+def friendly_error(raw):
+    """Devuelve mensaje amigable en español; el crudo va solo en detalles/reporte."""
+    text = str(raw or "")
+    low = text.lower()
+    # Nuestros propios mensajes ya amigables se conservan.
+    if low.startswith(("url vacia", "url vacía")):
+        return "Pega primero el enlace del video."
+    if "sin audio" in low:
+        return "Este video no tiene pista de audio disponible."
+    if "formato de video inválido" in low or "formato de video invalido" in low:
+        return "La calidad elegida no contiene video. Elige otra calidad."
+    if "no se pudo generar el archivo" in low or low.strip() == "error descarga":
+        return "La descarga no se completó. Inténtalo de nuevo o elige otra calidad."
+    if "no ffmpeg" in low:
+        return UNKNOWN_ERROR_MSG
+    for pattern, msg in _FRIENDLY_ERRORS:
+        if re.search(pattern, low):
+            return msg
+    return UNKNOWN_ERROR_MSG
+
+
+def normalize_video_url(url):
+    """Normaliza enlaces de Facebook (móvil/compartidos) a la forma que yt-dlp maneja mejor."""
+    u = str(url or "").strip()
+    u = re.sub(r"^https?://(m|mbasic|touch)\.facebook\.com/", "https://www.facebook.com/", u, flags=re.I)
+    u = re.sub(r"^https?://(www\.)?facebook\.com/share/[vr]/", "https://www.facebook.com/share/v/", u, flags=re.I)
+    return u
+
+
+def is_facebook_url(url):
+    return bool(re.search(r"(facebook\.com|fb\.watch|fb\.com)/", str(url or ""), re.I))
+
+
+def format_with_fallback(format_id, kind="video"):
+    """El format_id elegido al buscar puede caducar (p. ej. Facebook DASH):
+    si ya no existe, yt-dlp cae a la mejor opción en vez de fallar."""
+    fid = str(format_id) if format_id else ""
+    if kind == "audio":
+        return f"{fid}/bestaudio/best" if fid else "bestaudio/best"
+    return f"{fid}/bestvideo+bestaudio/best" if fid else "bestvideo+bestaudio/best"
+
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+}
+
+
 def get_ydl_opts(
     quiet=True,
     skip_download=True,
@@ -385,7 +470,7 @@ def get_ydl_opts(
         "http_headers": {
             "User-Agent": ua,
             "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
         },
     }
     if player_client:
@@ -432,6 +517,7 @@ def extract_video_info(video_url, quiet=True, logger_instance=None):
     except Exception:
         pass
 
+    video_url = normalize_video_url(video_url)
     force_playlist = bool(re.search(r"[?&]list=", video_url))
 
     is_youtube = "youtube.com" in video_url or "youtu.be" in video_url
@@ -908,6 +994,24 @@ class Api:
         except:
             pass
 
+    def _check_ytdlp_update_hint(self):
+        """Tras un error, revisa en segundo plano si hay yt-dlp nuevo y avisa en la UI."""
+        def task():
+            try:
+                res = self.check_ytdlp_update()
+                if res and res.get("has_update"):
+                    ver = str(res.get("latest_version") or "").replace("'", "")
+                    js = f"if(window.backendYtdlpUpdateHint) window.backendYtdlpUpdateHint('{ver}');"
+                    self.activity.evaluateJavascriptString(js)
+            except Exception as e:
+                log_android(f"Error revisando actualizacion yt-dlp tras error: {e}")
+        threading.Thread(target=task, daemon=True).start()
+
+    def _error_result(self, raw):
+        """Respuesta de error para la UI: mensaje amigable + detalle crudo aparte."""
+        self._check_ytdlp_update_hint()
+        return {"error": friendly_error(raw), "error_details": str(raw)}
+
     def format_file_size(self, bytes_size):
         if not bytes_size:
             return "0 B"
@@ -1307,7 +1411,7 @@ class Api:
     def get_video_info(self, video_url):
         try:
             if not video_url:
-                return {"error": "URL vacia"}
+                return self._error_result("URL vacia")
 
             self.show_message("Obteniendo informacion del video...", "loading")
 
@@ -1320,7 +1424,7 @@ class Api:
                     self._report_to_discord(
                         "Info Extraction", video_url, "Info", error=err
                     )
-                    return {"error": err}
+                    return self._error_result(err)
             except Exception as extract_error:
                 error_msg = str(extract_error)
                 log_android(f"Extraccion fallida: {error_msg}")
@@ -1329,9 +1433,11 @@ class Api:
                     self._report_to_discord(
                         "Info Extraction", video_url, "Info", error=error_msg
                     )
+                    self._check_ytdlp_update_hint()
                     return {
                         "error": "YOUTUBE_BOT_BLOCK",
-                        "message": "Proteccion anti-bot.",
+                        "message": friendly_error(error_msg),
+                        "error_details": error_msg,
                         "solutions": [
                             "1. Otro video",
                             "2. Otro dispositivo",
@@ -1419,7 +1525,7 @@ class Api:
                 }
         except Exception as e:
             self._report_to_discord("Info Extraction", video_url, "Info", error=str(e))
-            return {"error": str(e)}
+            return self._error_result(e)
 
     def convert_audio(self, video_url, format_id):
         tmpdir = None
@@ -1445,7 +1551,8 @@ class Api:
                         self.update_progress(pct, f"Descargando audio a {speed}")
 
             opts = {
-                "format": str(format_id) if format_id else "bestaudio/best",
+                "format": format_with_fallback(format_id, "audio"),
+                "http_headers": BROWSER_HEADERS,
                 "outtmpl": str(tmpdir / "audio.%(ext)s"),
                 "quiet": False,
                 "no_warnings": True,
@@ -1503,7 +1610,7 @@ class Api:
                 "MP3",
                 error=str(e),
             )
-            return {"error": str(e)}
+            return self._error_result(e)
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
@@ -1873,7 +1980,7 @@ class Api:
                     f"download_multiple: transcoded {av1_skipped} AV1 items to H264"
                 )
             if had_error:
-                result = {"success": False, "error": "; ".join(errors)}
+                result = {"success": False, **self._error_result("; ".join(errors))}
             else:
                 result = {"success": True}
             if av1_skipped:
@@ -1888,7 +1995,7 @@ class Api:
                 "Bulk",
                 error=str(e),
             )
-            return {"error": str(e)}
+            return self._error_result(e)
 
     def download_direct(self, video_url, format_id):
         title = "video"
@@ -1929,7 +2036,8 @@ class Api:
             duration = info.get("duration")
             video_id = info.get("id")
             ydl_opts = {
-                "format": str(format_id),
+                "format": format_with_fallback(format_id),
+                "http_headers": BROWSER_HEADERS,
                 "outtmpl": str(self.get_downloads_folder() / f"{safe_title}.%(ext)s"),
                 "quiet": False,
                 "no_warnings": True,
@@ -2044,14 +2152,14 @@ class Api:
                 str(format_id),
                 error=str(e),
             )
-            return {"error": str(e)}
+            return self._error_result(e)
 
     def start_merge(self, video_url, video_format_id):
         tmpdir = None
         try:
             ff = get_ffmpeg_path()
             if not ff:
-                return {"error": "No FFmpeg"}
+                return self._error_result("No FFmpeg")
             self.update_progress(0, "Obteniendo metadatos...")
             use_sb = self.settings.get("sponsorblock", False)
             info = extract_video_info(
@@ -2068,9 +2176,9 @@ class Api:
                 for fmt in fmt_list:
                     if str(fmt.get("format_id")) == str(video_format_id):
                         if not fmt.get("vcodec") or fmt.get("vcodec") == "none":
-                            return {
-                                "error": "Formato de video inválido (sin pista de video)"
-                            }
+                            return self._error_result(
+                                "Formato de video inválido (sin pista de video)"
+                            )
                         break
             audios = [
                 f
@@ -2078,7 +2186,7 @@ class Api:
                 if f.get("acodec") and f.get("acodec") != "none"
             ]
             if not audios:
-                return {"error": "Sin audio"}
+                return self._error_result("Sin audio")
             audios.sort(key=lambda x: x.get("abr") or 0, reverse=True)
             audio_id = audios[0]["format_id"]
             tmpdir = Path(tempfile.mkdtemp(prefix="yt_m_"))
@@ -2104,7 +2212,8 @@ class Api:
             vo = tmpdir / "v.%(ext)s"
             with yt_dlp.YoutubeDL(
                 {
-                    "format": str(video_format_id),
+                    "format": format_with_fallback(video_format_id),
+                    "http_headers": BROWSER_HEADERS,
                     "outtmpl": str(vo),
                     "progress_hooks": [make_hook("v")],
                     "quiet": True,
@@ -2116,7 +2225,8 @@ class Api:
             ao = tmpdir / "a.%(ext)s"
             with yt_dlp.YoutubeDL(
                 {
-                    "format": str(audio_id),
+                    "format": format_with_fallback(audio_id, "audio"),
+                    "http_headers": BROWSER_HEADERS,
                     "outtmpl": str(ao),
                     "progress_hooks": [make_hook("a")],
                     "quiet": True,
@@ -2142,7 +2252,7 @@ class Api:
                 log_android(
                     f"start_merge: missing video or audio file; vf={vf}, af={af}, tmpdir listing={[str(x) for x in tmpdir.iterdir()]}"
                 )
-                return {"error": "Error descarga"}
+                return self._error_result("Error descarga")
             if vf.suffix.lower() in (".jpg", ".jpeg", ".webp", ".png"):
                 log_android(
                     f"start_merge: selected video file looks like an image: {vf}"
@@ -2198,7 +2308,7 @@ class Api:
                 f"Merge {video_format_id}",
                 error=err_msg,
             )
-            return {"error": err_msg}
+            return self._error_result(err_msg)
         except Exception as e:
             self._report_to_discord(
                 title if "title" in locals() else "Merge",
@@ -2206,7 +2316,7 @@ class Api:
                 f"Merge {video_format_id}",
                 error=str(e),
             )
-            return {"error": str(e)}
+            return self._error_result(e)
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)

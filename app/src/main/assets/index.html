@@ -656,6 +656,11 @@
             display: block;
         }
 
+
+        .error-details-btn { margin-top: 8px; background: transparent; border: 1px solid currentColor; color: inherit; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+        .error-details { display: none; margin-top: 8px; font-size: 11px; white-space: pre-wrap; word-break: break-word; opacity: 0.85; text-align: left; }
+        .error-details.show { display: block; }
+        .ytdlp-hint { margin-top: 8px; font-size: 13px; font-weight: 600; }
         .message.error {
             background-color: var(--error-bg);
             color: var(--error-text);
@@ -1877,6 +1882,10 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 autoSearchTimeout = setTimeout(() => {
                     searchVideo();
                 }, 800);
+            } else if (/^https?:\/\//i.test(url) && document.getElementById("compatToggle") && document.getElementById("compatToggle").checked) {
+                autoSearchTimeout = setTimeout(() => {
+                    searchVideo();
+                }, 800);
             } else {
                 if (videoPanel.classList.contains("show")) {
                     videoPanel.classList.remove("show");
@@ -1970,17 +1979,13 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     showMessage("");
                     rightPanel.style.display = "flex";
                 } else if (data.error === 'YOUTUBE_BOT_BLOCK') {
-                    const solutionsHTML = data.solutions
-                        .map(s => `<div style="margin: 8px 0; font-size: 13px;">${s}</div>`)
-                        .join('');
-                    const msgContent = `<div style="text-align: left;"><strong>${data.message}</strong><div style="margin-top: 12px;">${solutionsHTML}</div></div>`;
-                    showMessage(msgContent, "error");
+                    showError(data.message, data.error_details);
                 } else {
-                    showMessage(`Error: ${data.error || "No se pudo obtener la informacion"}`, "error");
+                    showError(data.error || "No se pudo obtener la información del video.", data.error_details);
                 }
             } catch (error) {
                 console.error("Error:", error);
-                showMessage("Error procesando solicitud", "error");
+                showError("Error desconocido, se ha notificado y estamos trabajando en él.", String(error && error.message || error));
             }
         }
 
@@ -2400,7 +2405,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 await executeDownloadJob(activeJob);
             } catch (error) {
                 console.error("Error:", error);
-                showMessage("Error en la app nativa", "error");
+                showError("Error desconocido, se ha notificado y estamos trabajando en él.", String(error && error.message || error));
             }
             
             processNextInQueue();
@@ -2479,9 +2484,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     }
                 }
             } else if (result && result.error) {
-                showMessage(`Error: ${result.error}`, "error");
+                showError(result.error, result.error_details);
             } else {
-                showMessage(`Error desconocido al procesar la descarga`, "error");
+                showError("Error desconocido, se ha notificado y estamos trabajando en él.", JSON.stringify(result || {}));
             }
         }
 
@@ -2531,6 +2536,40 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     } catch (e) {}
                 }
             }
+        };
+
+
+        function showError(message, details) {
+            messageDiv.style.display = "block";
+            messageDiv.className = "message error";
+            messageDiv.innerHTML = "";
+            const text = document.createElement("div");
+            text.textContent = message || "Error desconocido, se ha notificado y estamos trabajando en él.";
+            messageDiv.appendChild(text);
+            const raw = details || message || "";
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "error-details-btn";
+            btn.textContent = "Mostrar detalles";
+            const pre = document.createElement("div");
+            pre.className = "error-details";
+            pre.textContent = raw;
+            btn.addEventListener("click", () => {
+                const open = pre.classList.toggle("show");
+                btn.textContent = open ? "Ocultar detalles" : "Mostrar detalles";
+            });
+            messageDiv.appendChild(btn);
+            messageDiv.appendChild(pre);
+            window.log(`UI Error: ${message} | detalles: ${raw}`);
+        }
+
+        window.backendYtdlpUpdateHint = function (version) {
+            if (!messageDiv.classList.contains("error")) return;
+            if (messageDiv.querySelector(".ytdlp-hint")) return;
+            const hint = document.createElement("div");
+            hint.className = "ytdlp-hint";
+            hint.textContent = `Hay una actualización de yt-dlp disponible (${version}). Actualízalo desde Ajustes, puede resolver este error.`;
+            messageDiv.appendChild(hint);
         };
 
         function showMessage(text, type) {
@@ -2654,7 +2693,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     ytdlpStatusText.innerHTML = `✅ <b>yt-dlp está al día</b> (v${res.current_version}).`;
                     updateYtdlpActionBtn.style.display = "none";
                 } else {
-                    ytdlpStatusText.innerHTML = `⚠️ No se pudo comprobar: ${res.error || 'Error de conexión'}.`;
+                    ytdlpStatusText.textContent = '⚠️ No se pudo comprobar si hay actualización. Revisa tu conexión.';
                     updateYtdlpActionBtn.style.display = "none";
                 }
             } catch (err) {
@@ -2688,7 +2727,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                         window.AndroidApp.show_toast("yt-dlp actualizado a v" + res.new_version);
                     }
                 } else {
-                    ytdlpStatusText.innerHTML = `❌ Error actualizando: ${res.error || 'Fallo desconocido'}`;
+                    ytdlpStatusText.textContent = '❌ Error actualizando yt-dlp. Inténtalo de nuevo.';
                     updateYtdlpBtnText.textContent = `Reintentar actualización`;
                 }
             } catch (err) {

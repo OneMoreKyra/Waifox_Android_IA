@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace 'com.WaiFox.OneMoreKyra'
-    compileSdk 35
+    compileSdk 37
 
     defaultConfig {
         applicationId "com.WaiFox.OneMoreKyra"
-        minSdk 26 // Android 8.0 (decision Kyra); Chaquopy 16 exige >= 24
-        targetSdk 35 // Android 15: edge-to-edge y timeout FGS dataSync gestionados en Java
+        minSdk 26 // Android 8.0 (decision Kyra); Chaquopy 17 exige >= 24
+        targetSdk 37 // Android 17; edge-to-edge/FGS dataSync ya gestionados, minSdk sigue 26
         versionCode 20202
         versionName "2.2.2"
 
@@ -52,19 +52,12 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_11
-        targetCompatibility JavaVersion.VERSION_11
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 }
 
-// Forzar una sola version de kotlin-stdlib para evitar clases duplicadas
-configurations.all {
-    resolutionStrategy {
-        force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.24'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.24'
-    }
-}
+// AGP 9 trae Kotlin integrado; no forzar kotlin-stdlib viejo.
 
 chaquopy {
     defaultConfig {

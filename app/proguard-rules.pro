@@ -1,8 +1,8 @@
 # Reglas R8 de WaiFox (minify activado en release)
 # Python (Chaquopy) llama a Java por reflexion con nombres literales:
 # activity.evaluateJavascriptString(...), activity.getFilesDir(), etc.
--keep class com.WaiFox.OneMoreKyra.MainActivity { public *; }
--keep class com.WaiFox.OneMoreKyra.DownloadForegroundService { *; }
+-keep class com.WaiFox.OneMoreKyra.MainActivity { <init>(...); public *; }
+-keep class com.WaiFox.OneMoreKyra.DownloadForegroundService { <init>(...); *; }
 # Puente JS de la WebView: los nombres de metodo son la API que usa index.html
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

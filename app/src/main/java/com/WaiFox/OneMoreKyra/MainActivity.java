@@ -1,26 +1,37 @@
 package com.WaiFox.OneMoreKyra;
 
 import android.annotation.SuppressLint;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.DocumentsContract;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
-import android.view.View;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import androidx.core.app.NotificationCompat;
-import androidx.core.app.NotificationManagerCompat;
 
-
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -28,27 +39,40 @@ import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 public class MainActivity extends AppCompatActivity {
     private WebView webView;
     private PyObject api;
     private PyObject jsonModule;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService bridgeExecutor = Executors.newCachedThreadPool();
     private static final int PERMISSION_REQUEST_CODE = 1001;
     private static final int FOLDER_PICKER_REQUEST_CODE = 9999;
     private String pendingCallId = null;
-    private static final String CHANNEL_ID = "download_channel";
+    private String pendingSharedUrl = null;
+    private boolean pageLoaded = false;
 
-    private void createNotificationChannel() {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            CharSequence name = "Descargas en segundo plano";
-            String description = "Notificaciones de progreso de descargas";
-            int importance = NotificationManager.IMPORTANCE_LOW;
-            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, name, importance);
-            channel.setDescription(description);
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) nm.createNotificationChannel(channel);
+    // Ajuste cacheado: update_notification llega con cada hook de progreso y
+    // no debe llamar a Python (get_settings) en cada uno.
+    private volatile boolean backgroundDownloadsEnabled = true;
+    private long lastNotificationAt = 0;
+    private int lastNotificationProgress = -1;
+
+    private final BroadcastReceiver cancelReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            evaluateJavascriptString(
+                    "if(window.cancelActiveDownload){window.cancelActiveDownload();}");
         }
-    }
+    };
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -62,59 +86,60 @@ public class MainActivity extends AppCompatActivity {
         Python py = Python.getInstance();
         jsonModule = py.getModule("json");
         PyObject mainModule = py.getModule("main");
-        
-        String defaultDownloads = new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaiFox").getAbsolutePath();
-        
-        api = mainModule.callAttr("Api", defaultDownloads, this);
 
-        createNotificationChannel();
+        String defaultDownloads = new File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "WaiFox").getAbsolutePath();
+
+        api = mainModule.callAttr("Api", defaultDownloads, this);
+        refreshBackgroundDownloadsCache();
         checkPermissions();
 
+        ContextCompat.registerReceiver(this, cancelReceiver,
+                new IntentFilter(DownloadForegroundService.ACTION_CANCEL),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+
         webView = findViewById(R.id.webView);
-        
+        setupEdgeToEdge();
+
         // LAYER_TYPE_HARDWARE da a la GPU un buffer nativo (ANB) correcto,
         // evitando el spam de errores 'Null anb' del driver Xiaomi/MediaTek GPUAUX.
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-        
+
         WebSettings settings = webView.getSettings();
-        
-        // Uso correcto de WebSettingsCompat para evitar advertencias de targetSdkVersion >= 33
         if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
             WebSettingsCompat.setForceDark(settings, WebSettingsCompat.FORCE_DARK_OFF);
         }
-        
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW); // IA: era ALWAYS_ALLOW
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setAllowFileAccess(true);
-        settings.setAllowFileAccessFromFileURLs(false); // IA: era true
-        settings.setAllowUniversalAccessFromFileURLs(false); // IA: era true
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
-            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                // Return true to handle the crash explicitly to avoid the app being killed
+            public void onPageFinished(WebView view, String url) {
+                pageLoaded = true;
+                deliverPendingSharedUrl();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view,
+                                               android.webkit.RenderProcessGoneDetail detail) {
                 return true;
             }
 
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                    startActivity(intent);
-                    return true;
-                }
-                return false;
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                    startActivity(intent);
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception ignored) {
+                    }
                     return true;
                 }
                 return false;
@@ -122,12 +147,105 @@ public class MainActivity extends AppCompatActivity {
         });
         webView.setWebChromeClient(new WebChromeClient());
         webView.addJavascriptInterface(new AndroidAppInterface(), "AndroidApp");
+        setupBackPress();
 
+        handleShareIntent(getIntent());
         webView.loadUrl("file:///android_asset/index.html");
     }
 
+    /** targetSdk 35: Android 15 dibuja edge-to-edge por defecto. Se aplica en
+     *  todas las versiones (minSdk 26) con padding de insets para que la UI
+     *  web no quede bajo la barra de estado/navegacion. */
+    private void setupEdgeToEdge() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        View root = (View) webView.getParent();
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            androidx.core.graphics.Insets bars =
+                    insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+        setSystemBarsDark(false);
+    }
+
+    private void setSystemBarsDark(boolean dark) {
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        controller.setAppearanceLightStatusBars(!dark);
+        controller.setAppearanceLightNavigationBars(!dark);
+    }
+
+    private void setupBackPress() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView == null) {
+                    finish();
+                    return;
+                }
+                webView.evaluateJavascript(
+                        "(window.__waifoxHandleBack ? window.__waifoxHandleBack() : 'exit')",
+                        value -> {
+                            if (value != null && value.contains("modal")) {
+                                // La UI ya cerro el modal superior.
+                            } else if (value != null && value.contains("downloading")) {
+                                // No matar la descarga: minimizar como Home.
+                                moveTaskToBack(true);
+                            } else {
+                                finish();
+                            }
+                        });
+            }
+        });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text == null) return;
+        Matcher m = Pattern.compile("https?://[^\\s]+").matcher(text);
+        if (m.find()) {
+            pendingSharedUrl = m.group().replaceAll("[)\\]}>\"']+$", "");
+            deliverPendingSharedUrl();
+        }
+    }
+
+    private void deliverPendingSharedUrl() {
+        if (!pageLoaded || pendingSharedUrl == null || webView == null) return;
+        String url = pendingSharedUrl;
+        pendingSharedUrl = null;
+        evaluateJavascriptString("if(window.handleSharedUrl){window.handleSharedUrl("
+                + JSONObject.quote(url) + ");}");
+    }
+
+    /** Llamado desde Python por reflexion: no renombrar (keep en proguard-rules.pro). */
     public void evaluateJavascriptString(String js) {
-        mainHandler.post(() -> webView.evaluateJavascript(js, null));
+        mainHandler.post(() -> {
+            if (webView != null) {
+                try {
+                    webView.evaluateJavascript(js, null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private void refreshBackgroundDownloadsCache() {
+        bridgeExecutor.execute(() -> {
+            try {
+                String value = api.callAttr("get_settings")
+                        .callAttr("get", "backgroundDownloads", true).toString();
+                backgroundDownloadsEnabled = !("false".equals(value) || "False".equals(value));
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     public class AndroidAppInterface {
@@ -136,63 +254,23 @@ public class MainActivity extends AppCompatActivity {
             return jsonModule.callAttr("dumps", obj).toString();
         }
 
-        @JavascriptInterface
-        public String get_settings() {
-            return toJsonString(api.callAttr("get_settings"));
-        }
-
-        @JavascriptInterface
-        public String select_download_folder() {
-             return toJsonString(api.callAttr("select_download_folder"));
-        }
-
-        @JavascriptInterface
-        public String save_theme(String theme) {
-            return toJsonString(api.callAttr("save_theme", theme));
-        }
-
-        @JavascriptInterface
-        public String save_sponsorblock(boolean enabled) {
-            return toJsonString(api.callAttr("save_sponsorblock", enabled));
-        }
-
-        @JavascriptInterface
-        public String get_app_info() {
-            return toJsonString(api.callAttr("get_app_info"));
-        }
-
-        @JavascriptInterface
-        public String check_for_updates() {
-            return toJsonString(api.callAttr("check_for_updates"));
-        }
-
-        @JavascriptInterface
-        public String get_video_info(String url) {
-            return toJsonString(api.callAttr("get_video_info", url));
-        }
-
-        @JavascriptInterface
-        public String convert_audio(String url, String format_id) {
-            return toJsonString(api.callAttr("convert_audio", url, format_id));
-        }
-
-        @JavascriptInterface
-        public String download_direct(String url, String format_id) {
-            return toJsonString(api.callAttr("download_direct", url, format_id));
-        }
-
-        @JavascriptInterface
-        public String start_merge(String url, String format_id) {
-            return toJsonString(api.callAttr("start_merge", url, format_id));
-        }
-
-        @JavascriptInterface
-        public String download_multiple(String[] urls, String downloadType, String resolution, String playlistTitle, String playlistUrl) {
-            return toJsonString(api.callAttr("download_multiple", urls, downloadType, resolution, playlistTitle, playlistUrl));
-        }
-
+        /** Unica via hacia Python: asincrona y con allowlist. Los metodos
+         *  sincronos antiguos (get_video_info, download_direct, ...) se
+         *  retiraron: bloqueaban el hilo JS y la UI ya no los usaba. */
         @JavascriptInterface
         public void executeAsync(String method, String callId, String jsonArgs) {
+            java.util.Set<String> allowed = new java.util.HashSet<>(java.util.Arrays.asList(
+                    "get_settings", "save_theme", "save_sponsorblock", "save_autoClipboard",
+                    "save_compatToggle", "save_backgroundDownloads", "get_app_info",
+                    "check_for_updates", "get_video_info", "convert_audio", "download_direct",
+                    "start_merge", "download_multiple", "check_ytdlp_update", "update_ytdlp",
+                    "get_ytdlp_version", "read_clipboard", "select_download_folder",
+                    "log_to_android", "cancel_download", "save_ytdlpAutoUpdate", "get_announcements"));
+            if (method == null || !allowed.contains(method)) return;
+            if (callId == null || !callId.matches("[A-Za-z0-9_]{1,64}")) return;
+            if ("save_backgroundDownloads".equals(method)) {
+                backgroundDownloadsEnabled = jsonArgs != null && jsonArgs.contains("true");
+            }
             if ("select_download_folder".equals(method)) {
                 mainHandler.post(() -> {
                     pendingCallId = callId;
@@ -201,7 +279,7 @@ public class MainActivity extends AppCompatActivity {
                 });
                 return;
             }
-            new Thread(() -> {
+            bridgeExecutor.execute(() -> {
                 String resultJson;
                 try {
                     PyObject pyArgs = jsonModule.callAttr("loads", jsonArgs);
@@ -213,143 +291,284 @@ public class MainActivity extends AppCompatActivity {
                     PyObject result = api.callAttr(method, params);
                     resultJson = toJsonString(result);
                 } catch (Exception e) {
-                    android.util.Log.e("JS-Bridge", "Error executing " + method + ": " + e.getMessage());
-                    resultJson = "{\"error\": " + toJsonString(PyObject.fromJava(e.getMessage())) + "}";
+                    android.util.Log.e("JS-Bridge", "Error executing " + method);
+                    resultJson = "{\"error\": " + JSONObject.quote(
+                            e.getMessage() == null ? "error" : e.getMessage()) + "}";
                 }
-
                 final String finalJson = resultJson;
                 mainHandler.post(() -> {
-                    String js = "if(window.resolveNativeCall) { window.resolveNativeCall('" + callId + "', " + finalJson + "); }";
-                    webView.evaluateJavascript(js, null);
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "if(window.resolveNativeCall){window.resolveNativeCall('"
+                                        + callId + "', " + finalJson + ");}", null);
+                    }
                 });
-            }).start();
+            });
         }
 
         @JavascriptInterface
         public void open_url(String url) {
-            Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            startActivity(browserIntent);
+            if (url == null || !url.startsWith("https://")) return;
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception ignored) {
+            }
         }
-        
+
+        /** Abrir un archivo descargado con la app que elija el usuario.
+         *  MediaScanner da un Uri de MediaStore sin necesitar READ_MEDIA_*
+         *  ni FileProvider; solo rutas de almacenamiento externo y
+         *  extensiones multimedia conocidas. */
+        @JavascriptInterface
+        public void open_file(String path) {
+            String mime = mediaMimeFor(path);
+            if (mime == null || !isExternalStoragePath(path)) {
+                toast("No se pudo abrir el archivo");
+                return;
+            }
+            MediaScannerConnection.scanFile(MainActivity.this,
+                    new String[]{path}, new String[]{mime},
+                    (scannedPath, uri) -> mainHandler.post(() -> {
+                        if (uri == null) {
+                            toast("No se pudo abrir el archivo");
+                            return;
+                        }
+                        Intent view = new Intent(Intent.ACTION_VIEW);
+                        view.setDataAndType(uri, mime);
+                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try {
+                            startActivity(view);
+                        } catch (Exception e) {
+                            toast("No hay una app para abrir este archivo");
+                        }
+                    }));
+        }
+
+        /** Abrir la carpeta de descargas en el explorador de archivos. */
+        @JavascriptInterface
+        public void open_folder(String path) {
+            String docId = documentIdFor(path);
+            if (docId == null) {
+                toast("No se pudo abrir la carpeta");
+                return;
+            }
+            Uri uri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", docId);
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, "vnd.android.document/directory");
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                startActivity(view);
+            } catch (Exception e) {
+                toast("No se pudo abrir la carpeta");
+            }
+        }
+
+        @JavascriptInterface
+        public void set_system_bars(boolean dark) {
+            mainHandler.post(() -> setSystemBarsDark(dark));
+        }
+
         @JavascriptInterface
         public void show_toast(String text) {
-            mainHandler.post(() -> Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show());
+            mainHandler.post(() -> Toast.makeText(
+                    MainActivity.this, text, Toast.LENGTH_SHORT).show());
         }
 
         @JavascriptInterface
         public void log(String tag, String message) {
-            android.util.Log.d(tag, message);
+            if (message == null) return;
+            String safe = message.length() > 1000 ? message.substring(0, 1000) : message;
+            android.util.Log.d(tag == null ? "WaiFox" : tag, safe);
         }
 
         @JavascriptInterface
         public void update_notification(String title, int progress, String message) {
-            String checkConfig = api.callAttr("get_settings").callAttr("get", "backgroundDownloads", true).toString();
-            if ("false".equals(checkConfig) || "False".equals(checkConfig)) return;
-
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                if (androidx.core.content.ContextCompat.checkSelfPermission(MainActivity.this, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    return;
-                }
+            if (!backgroundDownloadsEnabled) return;
+            boolean finishing = progress >= 100 || progress < 0;
+            long now = SystemClock.elapsedRealtime();
+            // Maximo ~4 actualizaciones/segundo; el cierre siempre pasa.
+            if (!finishing && (now - lastNotificationAt < 250
+                    || progress == lastNotificationProgress)) {
+                return;
             }
+            lastNotificationAt = now;
+            lastNotificationProgress = progress;
 
+            if (Build.VERSION.SDK_INT >= 33
+                    && ContextCompat.checkSelfPermission(MainActivity.this,
+                    android.Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
             mainHandler.post(() -> {
-                Intent serviceIntent = new Intent(MainActivity.this, DownloadForegroundService.class);
-                if (progress >= 100 || progress < 0) {
-                    serviceIntent.putExtra("stop", true);
-                } else {
-                    serviceIntent.putExtra("title", title);
-                    serviceIntent.putExtra("progress", progress);
-                    serviceIntent.putExtra("message", message);
-                }
+                Intent serviceIntent = new Intent(
+                        MainActivity.this, DownloadForegroundService.class);
                 try {
-                    androidx.core.content.ContextCompat.startForegroundService(MainActivity.this, serviceIntent);
-                } catch (Exception e) {}
+                    if (finishing) {
+                        // Parar sin startForegroundService: evita el crash de
+                        // "servicio en primer plano que nunca arranco".
+                        stopService(serviceIntent);
+                    } else {
+                        serviceIntent.putExtra("title", title);
+                        serviceIntent.putExtra("progress", progress);
+                        serviceIntent.putExtra("message", message);
+                        ContextCompat.startForegroundService(MainActivity.this, serviceIntent);
+                    }
+                } catch (Exception ignored) {
+                }
             });
         }
     }
 
-    private void checkPermissions() {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-            java.util.List<String> permissionsNeeded = new java.util.ArrayList<>();
-            
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                // Android 13+ permissions
-                permissionsNeeded.add(android.Manifest.permission.READ_MEDIA_VIDEO);
-                permissionsNeeded.add(android.Manifest.permission.READ_MEDIA_AUDIO);
-                permissionsNeeded.add(android.Manifest.permission.POST_NOTIFICATIONS);
-            } else {
-                // Legacy permissions
-                permissionsNeeded.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
-                permissionsNeeded.add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
-            }
-            permissionsNeeded.add(android.Manifest.permission.INTERNET);
+    private void toast(String text) {
+        mainHandler.post(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show());
+    }
 
-            java.util.List<String> listPermissionsNeeded = new java.util.ArrayList<>();
-            for (String p : permissionsNeeded) {
-                if (androidx.core.content.ContextCompat.checkSelfPermission(this, p) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    listPermissionsNeeded.add(p);
+    private boolean isExternalStoragePath(String path) {
+        if (path == null) return false;
+        try {
+            String canonical = new File(path).getCanonicalPath();
+            String root = Environment.getExternalStorageDirectory().getCanonicalPath();
+            return canonical.startsWith(root + File.separator)
+                    || canonical.startsWith("/storage/");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String mediaMimeFor(String path) {
+        if (path == null) return null;
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".avi")) return "video/x-msvideo";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
+        if (lower.endsWith(".aac")) return "audio/aac";
+        if (lower.endsWith(".ogg") || lower.endsWith(".opus")) return "audio/ogg";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".flac")) return "audio/flac";
+        return null;
+    }
+
+    /** /storage/emulated/0/Download/WaiFox -> primary:Download/WaiFox
+     *  /storage/XXXX-XXXX/Carpeta -> XXXX-XXXX:Carpeta */
+    private String documentIdFor(String path) {
+        if (path == null) return null;
+        try {
+            String canonical = new File(path).getCanonicalPath();
+            String root = Environment.getExternalStorageDirectory().getCanonicalPath();
+            if (canonical.equals(root)) return "primary:";
+            if (canonical.startsWith(root + File.separator)) {
+                return "primary:" + canonical.substring(root.length() + 1);
+            }
+            if (canonical.startsWith("/storage/")) {
+                String rest = canonical.substring("/storage/".length());
+                int slash = rest.indexOf('/');
+                if (slash > 0) {
+                    return rest.substring(0, slash) + ":" + rest.substring(slash + 1);
                 }
             }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
 
-            if (!listPermissionsNeeded.isEmpty()) {
-                androidx.core.app.ActivityCompat.requestPermissions(this, listPermissionsNeeded.toArray(new String[0]), PERMISSION_REQUEST_CODE);
+    private void checkPermissions() {
+        // Solo permisos de ejecucion reales: INTERNET es normal, READ_MEDIA_*
+        // no se necesita (la app escribe, no lee la galeria).
+        java.util.List<String> needed = new java.util.ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33) {
+            needed.add(android.Manifest.permission.POST_NOTIFICATIONS);
+        } else if (Build.VERSION.SDK_INT <= 29) {
+            needed.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        }
+        java.util.List<String> missing = new java.util.ArrayList<>();
+        for (String p : needed) {
+            if (ContextCompat.checkSelfPermission(this, p)
+                    != PackageManager.PERMISSION_GRANTED) {
+                missing.add(p);
             }
+        }
+        if (!missing.isEmpty()) {
+            ActivityCompat.requestPermissions(
+                    this, missing.toArray(new String[0]), PERMISSION_REQUEST_CODE);
         }
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            boolean allGranted = true;
-            for (int result : grantResults) {
-                if (result != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    allGranted = false;
-                    break;
-                }
+        if (requestCode != PERMISSION_REQUEST_CODE) return;
+        for (int i = 0; i < permissions.length; i++) {
+            if (android.Manifest.permission.WRITE_EXTERNAL_STORAGE.equals(permissions[i])
+                    && grantResults[i] != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Sin permiso de almacenamiento no se puede descargar",
+                        Toast.LENGTH_LONG).show();
             }
-            if (!allGranted) {
-                Toast.makeText(this, "Permisos necesarios para descargar", Toast.LENGTH_LONG).show();
-            }
+            // POST_NOTIFICATIONS denegado solo quita la notificacion de progreso.
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == FOLDER_PICKER_REQUEST_CODE) {
-            String pathResult = null;
-            if (resultCode == RESULT_OK && data != null) {
-                Uri uri = data.getData();
-                if (uri != null) {
-                    final int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    try {
-                        getContentResolver().takePersistableUriPermission(uri, takeFlags);
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    }
-                    
-                    String docId = android.provider.DocumentsContract.getTreeDocumentId(uri);
-                    if (docId != null && docId.startsWith("primary:")) {
-                        pathResult = android.os.Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + docId.substring(8);
-                    } else {
-                        Toast.makeText(this, "Por favor seleccione una carpeta en el almacenamiento interno principal", Toast.LENGTH_LONG).show();
-                    }
-                }
+        if (requestCode != FOLDER_PICKER_REQUEST_CODE || pendingCallId == null) return;
+        String pathResult = null;
+        if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            final int takeFlags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            try {
+                getContentResolver().takePersistableUriPermission(uri, takeFlags);
+            } catch (Exception ignored) {
             }
-            
-            if (pendingCallId != null) {
-                if (pathResult != null && !pathResult.isEmpty()) {
-                    api.callAttr("save_download_folder", pathResult);
-                    String jsonRes = "{\"success\":true,\"path\":\"" + pathResult.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
-                    String js = "if(window.resolveNativeCall) { window.resolveNativeCall('" + pendingCallId + "', " + jsonRes + "); }";
-                    evaluateJavascriptString(js);
-                } else {
-                    String js = "if(window.resolveNativeCall) { window.resolveNativeCall('" + pendingCallId + "', {\"error\": \"Cancelado\"}); }";
-                    evaluateJavascriptString(js);
-                }
-                pendingCallId = null;
+            String docId = DocumentsContract.getTreeDocumentId(uri);
+            if (docId != null && docId.startsWith("primary:")) {
+                pathResult = Environment.getExternalStorageDirectory().getAbsolutePath()
+                        + "/" + docId.substring(8);
+            } else {
+                Toast.makeText(this,
+                        "Por favor seleccione una carpeta en el almacenamiento interno principal",
+                        Toast.LENGTH_LONG).show();
             }
         }
+        if (pathResult != null && !pathResult.isEmpty()) {
+            api.callAttr("save_download_folder", pathResult);
+            evaluateJavascriptString("if(window.resolveNativeCall){window.resolveNativeCall('"
+                    + pendingCallId + "', {\"success\":true,\"path\":"
+                    + JSONObject.quote(pathResult) + "});}");
+        } else {
+            evaluateJavascriptString("if(window.resolveNativeCall){window.resolveNativeCall('"
+                    + pendingCallId + "', {\"error\": \"Cancelado\"});}");
+        }
+        pendingCallId = null;
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            unregisterReceiver(cancelReceiver);
+        } catch (Exception ignored) {
+        }
+        if (webView != null) {
+            webView.stopLoading();
+            webView.removeJavascriptInterface("AndroidApp");
+            View parent = (View) webView.getParent();
+            if (parent instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) parent).removeView(webView);
+            }
+            webView.destroy();
+            webView = null;
+        }
+        bridgeExecutor.shutdown();
+        super.onDestroy();
     }
 }

@@ -41,3 +41,23 @@ Pendientes de seguridad: lista blanca de métodos `executeAsync`,
 
 Apache-2.0 (ver LICENSE), con la salvedad de las obligaciones GPL de
 componentes FFmpeg/ffmpeg-kit que se distribuyan en el APK.
+
+## Versiones y releases
+
+Versionado semántico continuando la línea original (2.1.0): la siguiente es
+2.2.0. `versionCode = major*10000 + minor*100 + patch` (2.2.0 → 20200),
+siempre creciente; el 1 histórico de la 2.1.0 queda superado.
+
+Proceso: actualizar `versionName`/`versionCode` en `app/build.gradle` y la
+sección de `CHANGELOG.md` (para usuarios, sin tecnicismos), commit, y crear
+el tag `vX.Y.Z`. El workflow `.github/workflows/release.yml` (lo pega Kyra,
+sin permiso Workflows para Muse) verifica que el tag coincide con
+`versionName`, compila `assembleRelease`, publica `WaiFox-vX.Y.Z.apk` y su
+`.sha256` en GitHub Releases con las novedades del changelog.
+
+Firma: sin secretos de keystore, el APK release va firmado con clave debug
+(instalable para probar; no actualiza encima de una instalación con otra
+firma). Para firma definitiva, Kyra añade los secretos
+`WAIFOX_KEYSTORE_BASE64`, `WAIFOX_KEYSTORE_PASSWORD`, `WAIFOX_KEY_ALIAS` y
+`WAIFOX_KEY_PASSWORD` en Settings → Secrets and variables → Actions; el
+workflow y `app/build.gradle` ya los usan si existen. La clave nunca va al repo.

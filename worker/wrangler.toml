@@ -2,3 +2,7 @@ name = "waifox-reports"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 # Secreto (NO va en el repo):  wrangler secret put DISCORD_WEBHOOK_URL
+
+[[kv_namespaces]]
+binding = "COUNTER"
+id = "fd682fb9b6374c20a97b3e1c48975646"

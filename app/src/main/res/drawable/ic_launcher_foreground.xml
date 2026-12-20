@@ -1,9 +1,0 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <!-- Play/descarga sobre fondo: icono vectorial temporal hasta recuperar el arte original -->
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M42,32 L78,54 L42,76 Z"/>
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M32,84 h44 v6 h-44 z"/>
-</vector>

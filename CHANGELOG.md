@@ -1,6 +1,6 @@
 # Novedades de WaiFox
 
-## 2.3.0
+## 3.0.0
 
 - Nuevo diseño con los colores del logo, barra inferior y progreso circular sobre la miniatura.
 - Compatible desde Android 8 hasta Android 17.

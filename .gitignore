@@ -1,0 +1,66 @@
+# ==========================================
+# WaiFox Project .gitignore
+# ==========================================
+
+# --- Android / Gradle ---
+.gradle/
+build/
+local.properties
+.navigation/
+captures/
+*.apk
+*.ap_
+*.desktop
+*.bundle
+gradle-dist/
+
+# --- Python ---
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ruff_cache/
+.pytest_cache/
+
+# --- IDEs / Editors ---
+.idea/
+.vscode/
+.project
+.settings/
+*.iml
+*.iws
+*.ipr
+.classpath
+.metadata/
+
+# --- Local downloads / Large binaries ---
+descargas/
+downloads/
+jdk11/
+ffmpeg-wasm/
+ffmpeg_android_aarch64_mini/
+ffmpeg_android_x86_64_mini/
+*.tar.gz
+*.zip
+*.rar
+-p/
+
+# --- OS generated files ---
+Thumbs.db
+db.db
+Desktop.ini
+.DS_Store
+
+# IA: binarios y secretos fuera del repo
+*.so
+*.aar
+app/src/main/assets/ffmpeg/
+app/src/main/jniLibs/
+*.keystore
+*.jks
+keystore.properties
+.dev.vars

@@ -39,7 +39,7 @@ UPDATE_CHANNEL = "Android"
 CURRENT_VERSION = "2.1.0"
 # Endpoint del Worker intermediario (ver worker/). Sin secretos en la app:
 # el webhook de Discord vive solo como secreto del Worker.
-REPORT_ENDPOINT = "https://waifox-reports.SU-SUBDOMINIO.workers.dev/report"
+REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"
 
 logger = logging.getLogger(__name__)
 

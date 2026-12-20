@@ -1,5 +1,10 @@
 # Novedades de WaiFox
 
+## 3.0.2
+
+- El aviso de actualización se ve mejor, con las novedades en lista.
+- Ahora la actualización se descarga e instala desde la propia app, sin salir al navegador.
+
 ## 3.0.1
 
 - Arreglo para la pantalla en blanco al volver a la app después de minimizarla.

@@ -7,3 +7,5 @@
 Despliegue: cuenta Cloudflare (correo de Muse), `wrangler deploy`,
 `wrangler secret put DISCORD_WEBHOOK_URL` con un webhook NUEVO (el anterior
 estaba en el APK distribuido: hay que borrarlo/rotarlo en Discord).
+
+Desplegado: https://waifox-reports.sunna-140.workers.dev

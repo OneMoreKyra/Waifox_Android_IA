@@ -5,17 +5,20 @@ plugins {
 
 android {
     namespace 'com.WaiFox.OneMoreKyra'
-    compileSdk 34
+    compileSdk 35
 
     defaultConfig {
         applicationId "com.WaiFox.OneMoreKyra"
-        minSdk 24
-        targetSdk 34
+        minSdk 26 // Android 8.0 (decision Kyra); Chaquopy 16 exige >= 24
+        targetSdk 35 // Android 15: edge-to-edge y timeout FGS dataSync gestionados en Java
         versionCode 20202
         versionName "2.2.2"
 
         ndk {
-            abiFilters "arm64-v8a", "x86_64"
+            // Solo arm64: x86_64 era solo emulador. armeabi-v7a NO es posible con
+            // Python 3.13 (Chaquopy: 32 bits solo con Python <= 3.11); bajar a
+            // 3.11 para dispositivos 32 bits queda diferido, no es un cambio menor.
+            abiFilters "arm64-v8a"
         }
     }
 
@@ -33,7 +36,8 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true // R8; keeps de reflexion (Chaquopy/FFmpegKit/JS) en proguard-rules.pro
+            shrinkResources false // beneficio minimo aqui; no arriesgar recursos/assets
             // Sin keystore de release en el entorno se firma con la clave debug:
             // instalable para probar, pero no es la firma definitiva de Kyra.
             signingConfig System.getenv('WAIFOX_KEYSTORE_PATH') ? signingConfigs.release : signingConfigs.debug
@@ -41,7 +45,7 @@ android {
         }
     }
 
-    packagingOptions {
+    packaging {
         jniLibs {
             useLegacyPackaging = true
         }
@@ -56,9 +60,9 @@ android {
 // Forzar una sola version de kotlin-stdlib para evitar clases duplicadas
 configurations.all {
     resolutionStrategy {
-        force 'org.jetbrains.kotlin:kotlin-stdlib:1.8.22'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22'
-        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22'
+        force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.24'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.24'
     }
 }
 
@@ -66,7 +70,7 @@ chaquopy {
     defaultConfig {
         version "3.13"
         pip {
-            install "yt-dlp>=2026.03.17"
+            install "yt-dlp==2026.03.17" // pin exacto reproducible; la app se auto-actualiza en caliente
         }
     }
 }
@@ -74,11 +78,11 @@ chaquopy {
 // El repositorio mavenCentral ya está configurado en settings.gradle globalmente.
 
 dependencies {
-    implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'com.google.android.material:material:1.9.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
-    implementation 'androidx.webkit:webkit:1.8.0'
-    implementation 'androidx.core:core:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.core:core:1.15.0'
     implementation 'io.github.jamaismagic.ffmpeg:ffmpeg-kit-lts-16kb:6.1.4'
     //implementation 'io.github.jamaismagic.ffmpeg:ffmpeg-kit-lts-full-gpl-16kb:6.1.4'
 }

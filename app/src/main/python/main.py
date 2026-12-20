@@ -2315,6 +2315,7 @@ class Api:
         try:
             ff = get_ffmpeg_path()
             if not ff:
+                self._report_to_discord("Merge", video_url, f"Merge {video_format_id}", error="No FFmpeg")
                 return self._error_result("No FFmpeg")
             self.update_progress(0, "Obteniendo metadatos...")
             use_sb = self.settings.get("sponsorblock", False)
@@ -2331,7 +2332,8 @@ class Api:
                 fmt_list = info.get("formats", [])
                 for fmt in fmt_list:
                     if str(fmt.get("format_id")) == str(video_format_id):
-                        if not fmt.get("vcodec") or fmt.get("vcodec") == "none":
+                        if fmt.get("vcodec") == "none":
+                            self._report_to_discord(title, video_url, f"Merge {video_format_id}", error="Formato de video inválido (sin pista de video)")
                             return self._error_result(
                                 "Formato de video inválido (sin pista de video)"
                             )
@@ -2342,7 +2344,11 @@ class Api:
                 if f.get("acodec") and f.get("acodec") != "none"
             ]
             if not audios:
-                return self._error_result("Sin audio")
+                # Twitter/X y otros: formatos progresivos con acodec
+                # desconocido (None), no "none": el archivo ya trae audio.
+                # Descarga directa en vez de fallar con "Sin audio".
+                log_android("start_merge: sin audio explicito, descarga directa")
+                return self.download_direct(video_url, video_format_id)
             audios.sort(key=lambda x: x.get("abr") or 0, reverse=True)
             audio_id = audios[0]["format_id"]
             self._ensure_free_space(info, video_format_id)
@@ -2410,6 +2416,7 @@ class Api:
                     f"start_merge: falta video o audio (vf={bool(vf)}, af={bool(af)}, "
                     f"archivos={len(list(tmpdir.iterdir()))})"
                 )
+                self._report_to_discord(title, video_url, f"Merge {video_format_id}", error="Error descarga: falta video o audio tras descargar")
                 return self._error_result("Error descarga")
             if vf.suffix.lower() in (".jpg", ".jpeg", ".webp", ".png"):
                 log_android("start_merge: el archivo de video parece una imagen")

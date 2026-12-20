@@ -28,6 +28,7 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -42,6 +43,10 @@ import com.chaquo.python.android.AndroidPlatform;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,6 +64,8 @@ public class MainActivity extends AppCompatActivity {
     private String pendingCallId = null;
     private String pendingSharedUrl = null;
     private boolean pageLoaded = false;
+    private volatile File pendingInstallApk = null;
+    private volatile boolean updateDownloading = false;
 
     // Ajuste cacheado: update_notification llega con cada hook de progreso y
     // no debe llamar a Python (get_settings) en cada uno.
@@ -320,6 +327,60 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        /** Descarga el APK de la release e instala sin salir de la app. */
+        @JavascriptInterface
+        public void download_and_install_update(String url) {
+            if (url == null || !url.startsWith("https://github.com/")) {
+                updateDownloadProgress(-1, "Enlace de actualización no válido", true);
+                return;
+            }
+            if (updateDownloading) return;
+            updateDownloading = true;
+            bridgeExecutor.execute(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    File dir = new File(getCacheDir(), "updates");
+                    if (!dir.exists()) dir.mkdirs();
+                    File apk = new File(dir, "WaiFox-update.apk");
+                    conn = (HttpURLConnection) new URL(url).openConnection();
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(60000);
+                    conn.setRequestProperty("User-Agent", "WaiFox-Updater");
+                    conn.setInstanceFollowRedirects(true);
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                    long total = conn.getContentLengthLong();
+                    long done = 0;
+                    int lastPct = -1;
+                    try (InputStream in = conn.getInputStream();
+                         FileOutputStream out = new FileOutputStream(apk)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                            done += n;
+                            int pct = total > 0 ? (int) (done * 100 / total) : -1;
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                updateDownloadProgress(pct,
+                                        "Descargando actualización… " + (pct >= 0 ? pct + "%" : ""), false);
+                            }
+                        }
+                    }
+                    if (apk.length() < 1000000) throw new Exception("APK incompleto");
+                    pendingInstallApk = apk;
+                    updateDownloadProgress(100, "Descarga lista, instalando…", false);
+                    mainHandler.post(MainActivity.this::installPendingUpdate);
+                } catch (Exception e) {
+                    updateDownloadProgress(-1,
+                            "No se pudo descargar la actualización. Inténtalo de nuevo.", true);
+                } finally {
+                    if (conn != null) conn.disconnect();
+                    updateDownloading = false;
+                }
+            });
+        }
+
         /** Abrir un archivo descargado con la app que elija el usuario.
          *  MediaScanner da un Uri de MediaStore sin necesitar READ_MEDIA_*
          *  ni FileProvider; solo rutas de almacenamiento externo y
@@ -449,6 +510,47 @@ public class MainActivity extends AppCompatActivity {
                 } catch (Exception ignored) {
                 }
             });
+        }
+    }
+
+    private void updateDownloadProgress(int pct, String text, boolean error) {
+        mainHandler.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "if(window.backendUpdateDownloadProgress){window.backendUpdateDownloadProgress("
+                                + pct + "," + JSONObject.quote(text) + "," + error + ");}", null);
+            }
+        });
+    }
+
+    private void installPendingUpdate() {
+        File apk = pendingInstallApk;
+        if (apk == null || !apk.exists()) return;
+        // Android 8+: permiso por app para instalar; si falta, ajustes y
+        // al volver (onResume) se reintenta solo.
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            toast("Permite instalar actualizaciones de WaiFox y vuelve a la app");
+            try {
+                Intent settings = new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(settings);
+            } catch (Exception e) {
+                updateDownloadProgress(-1, "No se pudo abrir el permiso de instalación", true);
+            }
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(
+                    this, getPackageName() + ".fileprovider", apk);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(uri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(install);
+            pendingInstallApk = null;
+        } catch (Exception e) {
+            updateDownloadProgress(-1, "No se pudo iniciar la instalación", true);
         }
     }
 
@@ -590,6 +692,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (pendingInstallApk != null) installPendingUpdate();
         if (webView != null) {
             webView.onResume();
             // Repintar tras minimizar: sin esto algunos GPU dejan el

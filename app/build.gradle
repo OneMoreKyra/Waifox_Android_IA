@@ -11,8 +11,8 @@ android {
         applicationId "com.WaiFox.OneMoreKyra"
         minSdk 26 // Android 8.0 (decision Kyra); Chaquopy 17 exige >= 24
         targetSdk 37 // Android 17; edge-to-edge/FGS dataSync ya gestionados, minSdk sigue 26
-        versionCode 30001
-        versionName "3.0.1"
+        versionCode 30002
+        versionName "3.0.2"
 
         ndk {
             // Solo arm64: x86_64 era solo emulador. armeabi-v7a NO es posible con

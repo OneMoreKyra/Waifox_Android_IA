@@ -1,2 +1,3 @@
-yt-dlp>=2024.03.10
-pywebview>=4.4.1
+# Solo referencia: Chaquopy instala desde el bloque pip de app/build.gradle.
+# Mantener el mismo pin exacto en ambos sitios.
+yt-dlp==2026.03.17

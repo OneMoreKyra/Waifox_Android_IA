@@ -1,5 +1,11 @@
 # Novedades de WaiFox
 
+## 2.2.1
+
+- Icono y logo originales de WaiFox, de vuelta en la app.
+- Contador de videos descargados en la página del proyecto.
+- Reportes de error automáticos para arreglar fallos más rápido, sin enviar nunca qué descargaste.
+
 ## 2.2.0 — próxima versión
 
 - La app pesa mucho menos: se quitaron archivos repetidos que ya no hacían falta.

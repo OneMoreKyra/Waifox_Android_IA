@@ -1,7 +1,10 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 plugins {
-    id 'com.android.application' version '8.1.1' apply false
-    id 'com.android.library' version '8.1.1' apply false
+    // AGP 8.8.2: maximo soportado/probado por Chaquopy 16.0.0 (rango 7.0-8.8).
+    // compileSdk 35 oficial desde AGP 8.6; AGP 8.8 exige Gradle >= 8.10.2 y JDK 17.
+    // API 36 exigiria AGP >= 8.9.1 + Gradle >= 8.11.1 + Chaquopy >= 16.1: diferido.
+    id 'com.android.application' version '8.8.2' apply false
+    id 'com.android.library' version '8.8.2' apply false
     id 'com.chaquo.python' version '16.0.0' apply false
 }
 

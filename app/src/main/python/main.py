@@ -40,6 +40,7 @@ CURRENT_VERSION = "2.2.0"
 # Endpoint del Worker intermediario (ver worker/). Sin secretos en la app:
 # el webhook de Discord vive solo como secreto del Worker.
 REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"
+PING_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/ping"
 
 logger = logging.getLogger(__name__)
 
@@ -924,6 +925,21 @@ class Api:
         # IA: ya no se reportan descargas (ni titulo ni URL). Solo errores,
         # al Worker intermediario. Ver README (privacidad) y worker/.
         if not error:
+            # Descarga completada: ping anonimo para el contador publico.
+            # Solo version de la app; nada del video ni del usuario.
+            def ping():
+                try:
+                    req = urllib.request.Request(
+                        PING_ENDPOINT,
+                        data=json.dumps({"app_version": CURRENT_VERSION}).encode("utf-8"),
+                        headers={"Content-Type": "application/json",
+                                 "User-Agent": "WaiFox-Android"},
+                    )
+                    with urllib.request.urlopen(req, timeout=10):
+                        pass
+                except Exception:
+                    pass
+            threading.Thread(target=ping, daemon=True).start()
             return
         def task():
             try:

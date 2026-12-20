@@ -37,7 +37,7 @@ import yt_dlp
 REPO_OWNER = "OneMoreKyra"
 REPO_NAME = "Waifox_Android_IA"
 UPDATE_CHANNEL = "Android"
-CURRENT_VERSION = "3.0.1"
+CURRENT_VERSION = "3.0.2"
 # Endpoint del Worker intermediario (ver worker/). Sin secretos en la app:
 # el webhook de Discord vive solo como secreto del Worker.
 REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"
@@ -1168,11 +1168,26 @@ class Api:
                 parsed = urllib.parse.urlparse(html_url)
                 if parsed.scheme != "https" or parsed.hostname != "github.com":
                     html_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest"
+                # Changelog limpio: sin la cola de firma/SHA que añade el
+                # workflow tras "---".
+                changelog = str(data.get("body") or "Sin notas de version.")
+                changelog = changelog.split("\n---", 1)[0].strip()
+                apk_url, apk_size = "", 0
+                for asset in data.get("assets") or []:
+                    name = str(asset.get("name") or "")
+                    dl = str(asset.get("browser_download_url") or "")
+                    parsed_dl = urllib.parse.urlparse(dl)
+                    if name.lower().endswith(".apk") and parsed_dl.scheme == "https" \
+                            and parsed_dl.hostname == "github.com":
+                        apk_url, apk_size = dl, int(asset.get("size") or 0)
+                        break
                 return {
                     "update_available": True,
                     "new_version": new_version,
                     "url": html_url,
-                    "changelog": data.get("body", "Sin notas de version."),
+                    "changelog": changelog,
+                    "apk_url": apk_url,
+                    "apk_size": apk_size,
                 }
             return {"update_available": False}
         except Exception as e:

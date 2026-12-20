@@ -411,10 +411,28 @@ def friendly_error(raw):
 
 
 def normalize_video_url(url):
-    """Normaliza enlaces de Facebook (móvil/compartidos) a la forma que yt-dlp maneja mejor."""
+    """Normaliza enlaces de Facebook a la forma que yt-dlp maneja mejor.
+
+    Ojo: share/r/ (reels) y share/v/ (videos) son rutas distintas; no se
+    reescribe una a otra, eso rompe el enlace. Si se puede, el enlace
+    compartido se resuelve a su URL canónica; si falla, se deja el original.
+    """
     u = str(url or "").strip()
     u = re.sub(r"^https?://(m|mbasic|touch)\.facebook\.com/", "https://www.facebook.com/", u, flags=re.I)
-    u = re.sub(r"^https?://(www\.)?facebook\.com/share/[vr]/", "https://www.facebook.com/share/v/", u, flags=re.I)
+    if re.match(r"^https?://(www\.)?facebook\.com/share/[a-z]/", u, flags=re.I):
+        try:
+            req = urllib.request.Request(u, method="HEAD", headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/121.0.0.0 Safari/537.36",
+            })
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                final = resp.geturl() or ""
+            if (re.match(r"^https?://(www\.)?facebook\.com/", final, flags=re.I)
+                    and "/share/" not in final and "/login" not in final):
+                return final
+        except Exception:
+            pass
     return u
 
 

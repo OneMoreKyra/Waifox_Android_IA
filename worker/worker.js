@@ -12,6 +12,21 @@ function limited(ip) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === "/ping" && req.method === "POST") {
+      if (limited(req.headers.get("CF-Connecting-IP") || "?"))
+        return new Response("rate limited", { status: 429 });
+      let n = 0;
+      if (env.COUNTER) {
+        n = parseInt(await env.COUNTER.get("videos") || "0", 10) + 1;
+        await env.COUNTER.put("videos", String(n));
+      }
+      return Response.json({ ok: true, count: n });
+    }
+    if ((url.pathname === "/stats" || url.pathname === "/count") && req.method === "GET") {
+      const n = env.COUNTER ? parseInt(await env.COUNTER.get("videos") || "0", 10) : 0;
+      if (url.pathname === "/count") return new Response(String(n));
+      return Response.json({ schemaVersion: 1, label: "videos descargados", message: String(n), color: "orange" });
+    }
     if (url.pathname === "/announcements" && req.method === "GET")
       return Response.json(ANNOUNCEMENTS);
     if (url.pathname === "/report" && req.method === "POST") {

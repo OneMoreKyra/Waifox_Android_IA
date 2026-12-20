@@ -1,5 +1,15 @@
 # Novedades de WaiFox
 
+## 2.3.0
+
+- Nuevo diseño con los colores del logo, barra inferior y progreso circular sobre la miniatura.
+- Compatible desde Android 8 hasta Android 17.
+- Arreglo para descargar videos y reels de Facebook que antes fallaban.
+- Cuando algo falla, la app explica el problema con un mensaje claro y un botón para ver los detalles completos; si puede deberse a yt-dlp, revisa si hay actualización y te la recomienda.
+- Historial de descargas, cancelar desde la notificación, compartir enlaces a WaiFox y abrir el archivo al terminar.
+- Actualizaciones de yt-dlp más seguras y automáticas si tú lo activas.
+- Muchas correcciones internas de estabilidad, seguridad y rendimiento.
+
 ## 2.2.2
 
 - Arreglo para descargar videos de Facebook que antes fallaban.

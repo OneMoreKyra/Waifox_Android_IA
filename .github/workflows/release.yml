@@ -18,8 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.4' }
+        with: { gradle-version: '9.3.1' }
       - name: Verificar que el tag coincide con versionName
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -64,7 +66,7 @@ jobs:
             echo "---"
             echo "Firma: $SIGNING"
             echo "SHA-256: \`$(cut -d' ' -f1 WaiFox-${GITHUB_REF_NAME}.apk.sha256)\`"
-            echo "Requiere Android 7.0 o superior."
+            echo "Requiere Android 8.0 o superior."
           } >> release-notes.md
           cat release-notes.md
       - name: Publicar en GitHub Releases

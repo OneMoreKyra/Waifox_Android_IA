@@ -34,9 +34,9 @@ _setup_custom_ytdlp_path()
 import yt_dlp
 
 REPO_OWNER = "OneMoreKyra"
-REPO_NAME = "WaiFox_Android"
+REPO_NAME = "Waifox_Android_IA"
 UPDATE_CHANNEL = "Android"
-CURRENT_VERSION = "2.1.0"
+CURRENT_VERSION = "2.2.0"
 # Endpoint del Worker intermediario (ver worker/). Sin secretos en la app:
 # el webhook de Discord vive solo como secreto del Worker.
 REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"
@@ -864,9 +864,12 @@ class Api:
             with urllib.request.urlopen(req) as response:
                 data = json.loads(response.read().decode())
                 new_version = data.get("name") or data.get("tag_name")
+                if new_version:
+                    # Tags sin "v" (ej. 2.2.0); tolerar una "v" inicial.
+                    new_version = str(new_version).strip().lstrip("vV").strip()
                 if (
                     new_version
-                    and str(new_version).strip() != str(CURRENT_VERSION).strip()
+                    and new_version != str(CURRENT_VERSION).strip().lstrip("vV")
                 ):
                     return {
                         "update_available": True,

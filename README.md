@@ -5,7 +5,7 @@ Descarga tus videos favoritos y conviértelos a MP3, directo desde tu teléfono 
 Pega el enlace, elige calidad y listo. Sin cuentas, sin vueltas.
 
 ![Videos descargados](https://img.shields.io/endpoint?url=https://waifox-reports.sunna-140.workers.dev/stats)
-![Descargas de la app](https://img.shields.io/github/downloads/OneMoreKyra/Waifox_Android_IA/total)
+![Descargas de la app](https://img.shields.io/github/downloads/OneMoreKyra/WaiFox_Android/total)
 
 
 ## Qué puedes hacer

@@ -129,6 +129,11 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public boolean onRenderProcessGone(WebView view,
                                                android.webkit.RenderProcessGoneDetail detail) {
+                // Renderer muerto (p. ej. al minimizar): sin esto la
+                // pantalla queda en blanco para siempre. Recrear la
+                // actividad crea un WebView nuevo y recarga la UI.
+                pageLoaded = false;
+                mainHandler.post(() -> recreate());
                 return true;
             }
 
@@ -353,14 +358,38 @@ public class MainActivity extends AppCompatActivity {
                 toast("No se pudo abrir la carpeta");
                 return;
             }
-            Uri uri = DocumentsContract.buildDocumentUri(
+            Uri treeUri = DocumentsContract.buildTreeDocumentUri(
                     "com.android.externalstorage.documents", docId);
+            // 1) DocumentsUI/My Files con URI de arbol (la de documento
+            //    suelto no la abre Samsung: "No se pudo abrir la carpeta").
             Intent view = new Intent(Intent.ACTION_VIEW);
-            view.setDataAndType(uri, "vnd.android.document/directory");
+            view.setDataAndType(treeUri, "vnd.android.document/directory");
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
                 startActivity(view);
+                return;
+            } catch (Exception ignored) {
+            }
+            // 2) Selector de documentos abierto en esa carpeta.
+            try {
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI, treeUri);
+                picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(picker);
+                return;
+            } catch (Exception ignored) {
+            }
+            // 3) Ultimo recurso: documento suelto.
+            try {
+                Intent doc = new Intent(Intent.ACTION_VIEW);
+                doc.setDataAndType(DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents", docId),
+                        "vnd.android.document/directory");
+                doc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(doc);
             } catch (Exception e) {
                 toast("No se pudo abrir la carpeta");
             }
@@ -550,6 +579,32 @@ public class MainActivity extends AppCompatActivity {
                     + pendingCallId + "', {\"error\": \"Cancelado\"});}");
         }
         pendingCallId = null;
+    }
+
+    @Override
+    protected void onPause() {
+        if (webView != null) webView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) {
+            webView.onResume();
+            // Repintar tras minimizar: sin esto algunos GPU dejan el
+            // WebView en blanco al volver.
+            webView.requestLayout();
+            webView.invalidate();
+            mainHandler.postDelayed(() -> {
+                if (webView != null) {
+                    webView.invalidate();
+                    if (!pageLoaded) {
+                        webView.loadUrl("file:///android_asset/index.html");
+                    }
+                }
+            }, 300);
+        }
     }
 
     @Override

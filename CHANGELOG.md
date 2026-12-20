@@ -1,5 +1,11 @@
 # Novedades de WaiFox
 
+## 2.2.2
+
+- Arreglo para descargar videos de Facebook que antes fallaban.
+- Cuando algo falla, la app ahora explica el problema con un mensaje claro y un botón para ver los detalles completos.
+- Si un fallo puede deberse a yt-dlp, la app revisa si hay una actualización disponible y te la recomienda.
+
 ## 2.2.1
 
 - Icono y logo originales de WaiFox, de vuelta en la app.

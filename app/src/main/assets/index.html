@@ -578,6 +578,37 @@
             font-weight: 600;
         }
 
+        .history-label {
+            position: fixed;
+            bottom: 38px;
+            left: 20px;
+            font-size: 11px;
+            color: var(--text-secondary);
+            opacity: 0.7;
+            z-index: 999;
+            cursor: pointer;
+            font-family: monospace;
+            font-weight: 600;
+        }
+
+        .queue-cancel-btn, .history-actions button, .open-actions button {
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+            border-radius: 6px;
+            padding: 4px 10px;
+            font-size: 12px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .history-actions, .open-actions {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+            margin-top: 8px;
+        }
+
         .queue-label {
             position: fixed;
             bottom: 15px;
@@ -1409,6 +1440,17 @@
                     </label>
                 </div>
 
+                <div class="switch-group">
+                    <div class="switch-info">
+                        <label>Actualizar yt-dlp automáticamente</label>
+                        <p>Busca e instala nuevas versiones del motor en segundo plano</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="ytdlpAutoUpdateToggle">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+
                 <div class="ytdlp-update-card">
                     <div class="ytdlp-card-header">
                         <div class="ytdlp-title-group">
@@ -1449,6 +1491,20 @@
             </div>
             <div class="modal-footer">
                 <button type="button" id="closeQueueBtn" class="modal-close-btn">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="historyModal">
+        <div class="modal-content">
+            <div class="modal-header">Historial de Descargas</div>
+            <div class="modal-body" style="min-height: 200px;">
+                <div class="empty-queue" id="emptyHistoryMsg">Aqui se mostraran tus descargas completadas</div>
+                <div class="queue-list" id="historyListContainer" style="display: none;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="clearHistoryBtn" class="modal-close-btn">Limpiar</button>
+                <button type="button" id="closeHistoryBtn" class="modal-close-btn">Cerrar</button>
             </div>
         </div>
     </div>
@@ -1572,9 +1628,13 @@
 
     <div id="versionLabel" class="version-label"></div>
     <div id="queueLabel" class="queue-label">Descargas en cola: 0</div>
+    <div id="historyLabel" class="history-label">Historial</div>
 
     <script>
 function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} // IA: escape XSS
+        // Miniaturas: solo https y escapadas; una URL con comillas no debe
+        // romper el atributo src (el puente AndroidApp vive en esta WebView).
+        function safeThumbUrl(v){const u=String(v??'').trim();return /^https:\/\//i.test(u)?escHtml(u):'';}
 
         // Android Bridge Standardizer
         if (typeof window.AndroidApp !== 'undefined') {
@@ -1653,6 +1713,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
         const autoClipboardToggle = document.getElementById("autoClipboardToggle");
         const compatToggle = document.getElementById("compatToggle");
         const backgroundDownloadsToggle = document.getElementById("backgroundDownloadsToggle");
+        const ytdlpAutoUpdateToggle = document.getElementById("ytdlpAutoUpdateToggle");
         
         const queueLabel = document.getElementById("queueLabel");
         const queueModal = document.getElementById("queueModal");
@@ -1666,7 +1727,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
             closeQueueBtn.addEventListener("click", () => queueModal.classList.remove("show"));
         }
 
-        let selectedType = "video";
+        // Tipo recordado entre sesiones (p. ej. solo-audio por defecto).
+        let selectedType = localStorage.getItem("waifox_selectedType") === "audio" ? "audio" : "video";
+        let searchSeq = 0; // descarta respuestas de busquedas obsoletas
         let selectedQuality = null;
         let selectedFps = 60;
         let selectedExt = 'mp4';
@@ -1706,8 +1769,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     html += `
                         <div class="queue-item" id="activeQueueItem">
                             <div class="queue-item-top">
-                                <img src="${activeJob.thumbUrl || ''}" class="queue-item-thumb">
+                                <img src="${safeThumbUrl(activeJob.thumbUrl)}" class="queue-item-thumb">
                                 <div class="queue-item-title">${escHtml(activeJob.title || 'Video')}</div>
+                                <button type="button" class="queue-cancel-btn" data-cancel-active="1">${activeJob.cancelled ? 'Cancelando...' : 'Cancelar'}</button>
                             </div>
                             <div class="queue-item-progress">
                                 <div class="progress-bar">
@@ -1723,8 +1787,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     html += `
                         <div class="queue-item waiting">
                             <div class="queue-item-top">
-                                <img src="${job.thumbUrl || ''}" class="queue-item-thumb">
+                                <img src="${safeThumbUrl(job.thumbUrl)}" class="queue-item-thumb">
                                 <div class="queue-item-title">${escHtml(job.title || 'Video en cola')}</div>
+                                <button type="button" class="queue-cancel-btn" data-cancel-job="${escHtml(job.id)}">Cancelar</button>
                             </div>
                         </div>
                     `;
@@ -1735,6 +1800,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
         }
 
         function applyTheme(theme) {
+            if (window.AndroidApp && window.AndroidApp.set_system_bars) {
+                try { window.AndroidApp.set_system_bars(theme === "dark"); } catch (e) {}
+            }
             if (theme === "dark") {
                 document.body.classList.add("dark-mode");
                 themeToggle.textContent = "☀️";
@@ -1772,6 +1840,9 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     }
                     if (settings && settings.backgroundDownloads !== undefined) {
                         backgroundDownloadsToggle.checked = settings.backgroundDownloads;
+                    }
+                    if (settings && settings.ytdlpAutoUpdate !== undefined && ytdlpAutoUpdateToggle) {
+                        ytdlpAutoUpdateToggle.checked = settings.ytdlpAutoUpdate;
                     }
                     setTimeout(checkUpdates, 2000);
 
@@ -1820,6 +1891,12 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 window.pywebview.api.save_compatToggle(compatToggle.checked);
             }
             updateCompatUI();
+        });
+
+        if (ytdlpAutoUpdateToggle) ytdlpAutoUpdateToggle.addEventListener("change", () => {
+            if (window.pywebview && window.pywebview.api) {
+                window.pywebview.api.save_ytdlpAutoUpdate(ytdlpAutoUpdateToggle.checked);
+            }
         });
 
         backgroundDownloadsToggle.addEventListener("change", () => {
@@ -1895,12 +1972,14 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
             }
         });
 
-        document.querySelectorAll(".btn-toggle").forEach(btn => {
+        document.querySelectorAll(".btn-toggle[data-type]").forEach(btn => {
+            btn.classList.toggle("active", btn.dataset.type === selectedType);
             btn.addEventListener("click", (e) => {
                 e.preventDefault();
-                document.querySelectorAll(".btn-toggle").forEach(b => b.classList.remove("active"));
+                document.querySelectorAll(".btn-toggle[data-type]").forEach(b => b.classList.remove("active"));
                 btn.classList.add("active");
                 selectedType = btn.dataset.type;
+                localStorage.setItem("waifox_selectedType", selectedType);
                 loadQualityOptions();
             });
         });
@@ -1913,9 +1992,13 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
             }
             
             const job = {
+                id: "job_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8),
+                cancelled: false,
                 isPlaylist,
                 selectedType,
-                selectedQuality,
+                // Copia: buscar otro video reasigna selectedQuality/allFormats
+                // y no debe alterar un trabajo ya en cola.
+                selectedQuality: { ...selectedQuality },
                 playlistTitle: playlistTitle.textContent,
                 videoUrl: videoUrlInput.value.trim(),
                 title: isPlaylist ? playlistTitle.textContent : document.getElementById("videoTitle").textContent,
@@ -1928,7 +2011,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     showMessage("Selecciona al menos un video de la playlist", "error");
                     return;
                 }
-                job.urlsToDownload = Array.from(checkedInputs).map(cb => cb.value);
+                job.urlsToDownload = Array.from(checkedInputs).map(cb => cb.value).slice();
             }
             
             downloadQueue.push(job);
@@ -1948,6 +2031,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
         });
 
         async function searchVideo() {
+            const seq = ++searchSeq;
             const url = videoUrlInput.value.trim();
 
             if (!isValidYouTubeUrl(url)) {
@@ -1966,6 +2050,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 }
 
                 const data = await window.pywebview.api.get_video_info(url);
+                if (seq !== searchSeq) return; // llego tarde: hay una busqueda mas nueva
 
                 if (!data.error) {
                     isPlaylist = data.is_playlist || false;
@@ -1984,6 +2069,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     showError(data.error || "No se pudo obtener la información del video.", data.error_details);
                 }
             } catch (error) {
+                if (seq !== searchSeq) return;
                 console.error("Error:", error);
                 showError("Error desconocido, se ha notificado y estamos trabajando en él.", String(error && error.message || error));
             }
@@ -1993,7 +2079,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
             videoPanel.classList.add("show");
             playlistPanel.classList.remove("show");
 
-            document.getElementById("thumbnail").src = data.thumbnail;
+            document.getElementById("thumbnail").src = /^https:\/\//i.test(data.thumbnail || '') ? data.thumbnail : '';
             document.getElementById("videoTitle").textContent = data.title;
             document.getElementById("videoDuration").textContent = formatDuration(data.duration);
             document.getElementById("videoViews").textContent = formatViews(data.views);
@@ -2055,7 +2141,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
 
                 const thumbContainer = document.createElement('div');
                 thumbContainer.className = 'item-thumbnail-container';
-                if (entry.thumbnail) {
+                if (entry.thumbnail && /^https:\/\//i.test(entry.thumbnail)) {
                     thumbContainer.innerHTML = `<img src="${escHtml(entry.thumbnail)}" class="item-thumbnail" alt="">`;
                 }
 
@@ -2466,7 +2552,12 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 document.getElementById('progressFill').classList.remove('indeterminate');
             }
 
+            if (job.cancelled) {
+                showMessage("Descarga cancelada", "info");
+                return;
+            }
             if (result && result.success) {
+                addToHistory(job, result);
                 if (job.isPlaylist) {
                     let msg = "¡Descarga completada!";
                     if (result.skipped_av1) {
@@ -2476,12 +2567,14 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                         msg += " Se descargó sólo audio en algunos videos.";
                     }
                     showMessage(msg, "success");
+                    appendOpenActions(null, folderOf(result.path) || downloadPathInput.value || null);
                 } else {
                     if (result.filename) {
                         showMessage(`¡Descarga completada! Guardado: ${result.filename}`, "success");
                     } else {
                         showMessage("¡Descarga completada!", "success");
                     }
+                    appendOpenActions(result.path || null, folderOf(result.path));
                 }
             } else if (result && result.error) {
                 showError(result.error, result.error_details);
@@ -2500,7 +2593,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 fill.classList.remove('indeterminate');
                 const txt = document.getElementById("progressPercent");
                 if (txt && speed) {
-                    txt.innerHTML = `Descargando: <strong>${Math.round(percent)}%</strong> <span style="font-size:11px; opacity:0.7; margin-left:8px;">${speed}</span>`;
+                    txt.innerHTML = `Descargando: <strong>${Math.round(percent)}%</strong> <span style="font-size:11px; opacity:0.7; margin-left:8px;">${escHtml(speed)}</span>`;
                 }
             }
 
@@ -2511,7 +2604,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 qFill.classList.remove('indeterminate');
             }
             if (qText && speed) {
-                qText.innerHTML = `Descargando: <strong>${Math.round(percent)}%</strong> - ${speed}`;
+                qText.innerHTML = `Descargando: <strong>${Math.round(percent)}%</strong> - ${escHtml(speed)}`;
             }
         }
 
@@ -2593,10 +2686,10 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
 
             if (type === "loading") {
                 // Spinner animado + texto
-                messageDiv.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><div class="loader"></div><span>${text}</span></div>`;
+                messageDiv.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><div class="loader"></div><span>${escHtml(text)}</span></div>`;
             } else if (type === "error" && text.includes("Estrategias fallidas")) {
                 messageDiv.innerHTML = `
-                    <div style="font-weight:600; margin-bottom:5px;">${text}</div>
+                    <div style="font-weight:600; margin-bottom:5px;">${escHtml(text)}</div>
                     <div style="font-size:12px; opacity:0.9;">
                         YouTube bloqueo la extraccion. Intenta:<br>
                         1. Pegar el link de nuevo<br>
@@ -2605,7 +2698,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                     </div>
                 `;
             } else {
-                messageDiv.innerHTML = text;
+                messageDiv.textContent = text;
             }
         }
 
@@ -2613,7 +2706,7 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
             if (!seconds) return "0m";
             const hours = Math.floor(seconds / 3600);
             const minutes = Math.floor((seconds % 3600) / 60);
-            const secs = seconds % 60;
+            const secs = Math.floor(seconds % 60);
 
             if (hours > 0) {
                 return `${hours}h ${minutes}m`;
@@ -2771,7 +2864,12 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
         });
 
         window.openGithub = function () {
-            window.open("https://github.com/OneMoreKyra/YtDownloader_Android", "_blank");
+            const url = "https://github.com/OneMoreKyra/WaiFox_Android";
+            if (window.AndroidApp && window.AndroidApp.open_url) {
+                window.AndroidApp.open_url(url);
+            } else {
+                window.open(url, "_blank");
+            }
         };
 
         document.addEventListener("click", (e) => {
@@ -2785,6 +2883,170 @@ function escHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<'
                 }
             }
         });
+
+        // ---- Cancelar cola, historial, abrir archivo/carpeta, compartir ----
+        function folderOf(path) {
+            if (!path) return null;
+            const i = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+            return i > 0 ? path.slice(0, i) : null;
+        }
+
+        function appendOpenActions(filePath, folderPath) {
+            if (!window.AndroidApp || (!filePath && !folderPath)) return;
+            const row = document.createElement('div');
+            row.className = 'open-actions';
+            if (filePath && window.AndroidApp.open_file) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = 'Abrir archivo';
+                b.addEventListener('click', () => window.AndroidApp.open_file(filePath));
+                row.appendChild(b);
+            }
+            if (folderPath && window.AndroidApp.open_folder) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = 'Abrir carpeta';
+                b.addEventListener('click', () => window.AndroidApp.open_folder(folderPath));
+                row.appendChild(b);
+            }
+            if (row.children.length) messageDiv.appendChild(row);
+        }
+
+        const HISTORY_KEY = 'waifox_history';
+        function loadHistory() {
+            try {
+                const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (e) { return []; }
+        }
+        function saveHistory(items) {
+            try { localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, 50))); } catch (e) {}
+        }
+        function addToHistory(job, result) {
+            const items = loadHistory();
+            items.unshift({
+                id: job.id,
+                title: job.title || result.filename || 'Descarga',
+                url: job.videoUrl || '',
+                type: job.selectedType || 'video',
+                filename: result.filename || '',
+                path: result.path || '',
+                folder: folderOf(result.path) || downloadPathInput.value || '',
+                thumbUrl: /^https:\/\//i.test(job.thumbUrl || '') ? job.thumbUrl : '',
+                date: new Date().toISOString()
+            });
+            saveHistory(items);
+            renderHistory();
+        }
+        function renderHistory() {
+            const items = loadHistory();
+            const list = document.getElementById('historyListContainer');
+            const empty = document.getElementById('emptyHistoryMsg');
+            if (!list || !empty) return;
+            if (!items.length) {
+                empty.style.display = 'block';
+                list.style.display = 'none';
+                list.innerHTML = '';
+                return;
+            }
+            empty.style.display = 'none';
+            list.style.display = 'flex';
+            list.innerHTML = items.map(item => `
+                <div class="queue-item">
+                    <div class="queue-item-top">
+                        <img src="${safeThumbUrl(item.thumbUrl)}" class="queue-item-thumb">
+                        <div class="queue-item-title">${escHtml(item.title || 'Descarga')}</div>
+                    </div>
+                    <div class="progress-text">${escHtml(item.filename || '')} ${item.date ? '· ' + escHtml(new Date(item.date).toLocaleString()) : ''}</div>
+                    <div class="history-actions">
+                        ${item.path ? `<button type="button" data-history-action="open" data-history-id="${escHtml(item.id)}">Abrir</button>` : ''}
+                        ${(item.folder || folderOf(item.path)) ? `<button type="button" data-history-action="folder" data-history-id="${escHtml(item.id)}">Carpeta</button>` : ''}
+                        ${item.url ? `<button type="button" data-history-action="again" data-history-id="${escHtml(item.id)}">Descargar otra vez</button>` : ''}
+                        <button type="button" data-history-action="delete" data-history-id="${escHtml(item.id)}">Borrar</button>
+                    </div>
+                </div>`).join('');
+        }
+
+        const historyModal = document.getElementById('historyModal');
+        const historyLabel = document.getElementById('historyLabel');
+        if (historyLabel) historyLabel.addEventListener('click', () => { renderHistory(); historyModal.classList.add('show'); });
+        document.getElementById('closeHistoryBtn').addEventListener('click', () => historyModal.classList.remove('show'));
+        document.getElementById('clearHistoryBtn').addEventListener('click', () => { saveHistory([]); renderHistory(); });
+        document.getElementById('historyListContainer').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-history-action]');
+            if (!btn) return;
+            const items = loadHistory();
+            const item = items.find(i => i.id === btn.dataset.historyId);
+            if (!item) return;
+            const action = btn.dataset.historyAction;
+            if (action === 'open' && window.AndroidApp && window.AndroidApp.open_file) {
+                window.AndroidApp.open_file(item.path);
+            } else if (action === 'folder' && window.AndroidApp && window.AndroidApp.open_folder) {
+                window.AndroidApp.open_folder(item.folder || folderOf(item.path));
+            } else if (action === 'again') {
+                historyModal.classList.remove('show');
+                window.handleSharedUrl(item.url);
+            } else if (action === 'delete') {
+                saveHistory(items.filter(i => i.id !== item.id));
+                renderHistory();
+            }
+        });
+        renderHistory();
+
+        // Cancelar: los trabajos en espera se quitan de la cola al instante.
+        // El activo se marca cancelado y se pide a Python que aborte
+        // (cancel_download); si Python aun no lo implementa, el resultado
+        // se descarta al llegar en vez de guardarse en el historial.
+        window.cancelActiveDownload = function () {
+            if (!activeJob || activeJob.cancelled) return;
+            activeJob.cancelled = true;
+            updateQueueUI();
+            showMessage('Cancelando descarga...', 'info');
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.cancel_download) {
+                window.pywebview.api.cancel_download().catch(() => {});
+            }
+        };
+        document.getElementById('queueListContainer').addEventListener('click', (e) => {
+            const activeBtn = e.target.closest('[data-cancel-active]');
+            if (activeBtn) { window.cancelActiveDownload(); return; }
+            const btn = e.target.closest('[data-cancel-job]');
+            if (!btn) return;
+            const before = downloadQueue.length;
+            downloadQueue = downloadQueue.filter(job => job.id !== btn.dataset.cancelJob);
+            if (downloadQueue.length !== before) {
+                updateQueueUI();
+                showMessage('Descarga quitada de la cola', 'info');
+            }
+        });
+
+        // Enlace compartido desde otra app (intent SEND) o desde el historial.
+        window.handleSharedUrl = function (url) {
+            if (!url) return;
+            const compat = document.getElementById('compatToggle');
+            if (compat && !compat.checked && !isValidYouTubeUrl(url) && /^https?:\/\//i.test(url)) {
+                // Compartir a WaiFox ya es la intencion de descargar de ahi.
+                compat.checked = true;
+                if (window.pywebview && window.pywebview.api) {
+                    window.pywebview.api.save_compatToggle(true);
+                }
+                updateCompatUI();
+            }
+            videoUrlInput.value = url;
+            videoUrlInput.dispatchEvent(new Event('input'));
+        };
+
+        // Boton atras de Android: cerrar modal > minimizar si descarga > salir.
+        window.__waifoxHandleBack = function () {
+            const open = document.querySelector('.modal-overlay.show');
+            if (open) { open.classList.remove('show'); return 'modal'; }
+            const banner = document.getElementById('updateBanner');
+            if (banner && banner.classList.contains('show')) {
+                banner.classList.remove('show');
+                return 'modal';
+            }
+            if (isDownloading) return 'downloading';
+            return 'exit';
+        };
 
         loadTheme();
     </script>

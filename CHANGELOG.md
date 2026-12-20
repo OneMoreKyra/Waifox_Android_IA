@@ -1,5 +1,13 @@
 # Novedades de WaiFox
 
+## 3.0.1
+
+- Arreglo para la pantalla en blanco al volver a la app después de minimizarla.
+- El botón Abrir carpeta ahora abre la carpeta de descargas correctamente.
+- La cola de descargas se muestra bien alineada, sin botones desbordados.
+- Mejoras para descargar videos de X/Twitter y otros sitios que daban error.
+- Correcciones menores de estabilidad.
+
 ## 3.0.0
 
 - Nuevo diseño con los colores del logo, barra inferior y progreso circular sobre la miniatura.

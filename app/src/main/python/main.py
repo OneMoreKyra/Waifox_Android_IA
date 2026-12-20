@@ -37,7 +37,7 @@ import yt_dlp
 REPO_OWNER = "OneMoreKyra"
 REPO_NAME = "Waifox_Android_IA"
 UPDATE_CHANNEL = "Android"
-CURRENT_VERSION = "3.0.0"
+CURRENT_VERSION = "3.0.1"
 # Endpoint del Worker intermediario (ver worker/). Sin secretos en la app:
 # el webhook de Discord vive solo como secreto del Worker.
 REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"

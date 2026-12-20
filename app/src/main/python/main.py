@@ -5,8 +5,9 @@ import json
 import uuid
 import time
 import logging
-from datetime import datetime, timezone
 import urllib.request
+import urllib.parse
+import hashlib
 import threading
 import subprocess
 import shutil
@@ -41,10 +42,72 @@ CURRENT_VERSION = "2.2.2"
 # el webhook de Discord vive solo como secreto del Worker.
 REPORT_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/report"
 PING_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/ping"
+ANNOUNCEMENTS_ENDPOINT = "https://waifox-reports.sunna-140.workers.dev/announcements"
 
 logger = logging.getLogger(__name__)
 
+def _redact_log_text(msg):
+    """Item 3: nunca URLs ni titulos/rutas de descarga en logcat."""
+    text = str(msg)
+    text = re.sub(r"https?://\S+", "<url>", text)
+    text = re.sub(r"(Destination:\s*).*", r"\1<archivo>", text)
+    text = re.sub(r"title=[^'\"]*", "title=<titulo>", text)
+    text = re.sub(r"/(?:storage|data|sdcard)/\S+", "<ruta>", text)
+    return text
+
+
+def _version_tuple(v):
+    """Tupla numerica comparable (2.2.10 > 2.2.2); ignora sufijos no numericos."""
+    parts = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _atomic_replace_file(src, dst):
+    """Item 14: copia a temporal junto al destino y renombra atomico.
+    El original solo desaparece cuando el reemplazo ya esta en su sitio."""
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+    try:
+        src.unlink()
+    except Exception:
+        pass
+    return dst
+
+
+def _safe_extract_zip(zf, dest):
+    """Item 1: extraccion anti Zip-Slip, sin symlinks y con limites de tamano."""
+    dest = Path(dest).resolve()
+    total = 0
+    for info in zf.infolist():
+        name = info.filename
+        if not name or name.endswith("/"):
+            continue
+        # Symlink unix dentro del zip: rechazar.
+        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            raise Exception(f"Entrada symlink no permitida en el paquete: {name}")
+        target = (dest / name).resolve()
+        if dest != target and dest not in target.parents:
+            raise Exception(f"Ruta fuera de destino en el paquete: {name}")
+        total += info.file_size
+        if total > 100 * 1024 * 1024:
+            raise Exception("Paquete demasiado grande al extraer.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src_f, open(target, "wb") as out_f:
+            shutil.copyfileobj(src_f, out_f)
+
+
 def log_android(msg):
+    msg = _redact_log_text(msg)
     try:
         from android.util import Log
 
@@ -117,8 +180,7 @@ def apply_ffmpeg_bridge():
         @classmethod
         def patched_popen_run(cls, cmd, *args, **kwargs):
             if isinstance(cmd, list) and len(cmd) > 0 and (cmd[0] == "/system/bin/true" or "ffmpeg" in str(cmd[0]) or "ffprobe" in str(cmd[0])):
-                cmd_str = ' '.join(str(c) for c in cmd)
-                log_android(f"FFmpeg Bridge (Popen interceptado): {cmd_str}")
+                log_android(f"FFmpeg Bridge (Popen interceptado): {len(cmd)} args")
                 try:
                     from com.arthenica.ffmpegkit import ReturnCode
                     real_opts = _clean_opts(cmd[1:])
@@ -245,7 +307,7 @@ def run_ffmpeg(cmd):
     cmd_str_list = [str(x) for x in cmd]
     if ff == "/system/bin/true":
         # Usamos el puente nativo
-        log_android(f"FFmpeg Bridge (Manual): Ejecutando {' '.join(cmd_str_list)}")
+        log_android(f"FFmpeg Bridge (Manual): Ejecutando ({len(cmd_str_list)} args)")
         try:
             from com.arthenica.ffmpegkit import FFmpegKit, ReturnCode
             # Ignoramos el primer argumento si es el bridge_path
@@ -318,9 +380,6 @@ class YdlLogger:
 
 
 _cached_ffmpeg = None
-_cached_ffmpeg_av1 = None
-_ffmpeg_av1_support = None
-_ffmpeg_av1_support_checked = False
 
 INCOMPATIBLE_CODECS = ["av1", "av1x"]
 FALLBACK_CODEC = "libx264"
@@ -333,22 +392,16 @@ def is_incompatible_codec(codec_str):
     return any(inc in codec_lower for inc in INCOMPATIBLE_CODECS)
 
 
-def get_ffmpeg_path(force_av1=False, prefer_stable=True):
-    global _cached_ffmpeg, _cached_ffmpeg_av1
-
-    if _cached_ffmpeg_av1 is not None:
-        return _cached_ffmpeg_av1
+def get_ffmpeg_path():
+    global _cached_ffmpeg
     if _cached_ffmpeg is not None:
         return _cached_ffmpeg
-
     # Para el puente de software, indicamos una ruta que 'exista' en Android
-    # pero que sea inofensiva. El parche se encargará del resto.
+    # pero que sea inofensiva. El parche se encargara del resto.
     bridge_path = "/system/bin/true"
     if os.path.exists(bridge_path):
         _cached_ffmpeg = bridge_path
         return bridge_path
-    
-    # Fallback si por algun motivo /system/bin/true no existe
     _cached_ffmpeg = "ffmpeg"
     return "ffmpeg"
 
@@ -484,6 +537,7 @@ def get_ydl_opts(
         "skip_download": skip_download,
         "extract_flat": "in_playlist",
         "ffmpeg_location": get_ffmpeg_path(),
+        "socket_timeout": 20,
         "logger": logger_instance,
         "http_headers": {
             "User-Agent": ua,
@@ -496,131 +550,77 @@ def get_ydl_opts(
     return opts
 
 
-# keep a flag so the update check runs just once per process
-_version_checked = False
-
-
-def _async_check_update():
-    global _version_checked
-    if _version_checked:
-        return
-    _version_checked = True
-    try:
-        import yt_dlp.update as yupd
-
-        ydl = yt_dlp.YoutubeDL({"quiet": True})
-        upd = yupd.Updater(ydl)
-        info = upd.query_update(_output=True)
-        if info:
-            log_android(f"yt-dlp update available: {info}")
-        else:
-            log_android(f"yt-dlp at version {yt_dlp.version.__version__}, up to date")
-    except Exception as e:
-        log_android(f"yt-dlp update check failed: {e}")
-
+# Item 7: cache corta de info ya extraida (buscar -> descargar no re-extrae).
+_info_cache = {}
+_INFO_CACHE_TTL = 300  # 5 min; las URLs de formato caducan, no alargar
 
 
 def extract_video_info(video_url, quiet=True, logger_instance=None):
-    """Retrieve information for a YouTube URL which may represent a video or
-    a playlist.  If the URL contains a ``list=`` parameter we explicitly
-    enable playlist extraction so that yt-dlp returns the full entry set
-    instead of the first item.
+    """Info de un video o playlist.
+
+    Item 7: estrategias SECUENCIALES (antes 5 en paralelo siempre, lo que
+    multiplicaba peticiones y facilitaba el bloqueo anti-bot). La primera
+    que devuelve playlist o >=10 formatos gana; las demas solo corren si la
+    anterior falla o trae pocos formatos. Timeout por estrategia (45 s) y
+    global (150 s): un hilo colgado no bloquea al resto (se abandona).
     """
-
-    # start update check in background; don't delay callers
-    try:
-        import threading
-
-        threading.Thread(target=_async_check_update, daemon=True).start()
-    except Exception:
-        pass
-
     video_url = normalize_video_url(video_url)
     force_playlist = bool(re.search(r"[?&]list=", video_url))
 
-    is_youtube = "youtube.com" in video_url or "youtu.be" in video_url
-    
-    if not is_youtube:
-        # Para sitios que no son YouTube (como TikTok), evitamos múltiples estrategias
-        # en paralelo para no disparar protecciones anti-bot (Error 429).
-        strategies = [
-            (
-                "default",
-                get_ydl_opts(
-                    quiet=True, player_client=None, logger_instance=logger_instance
-                ),
-            )
-        ]
-    else:
-        strategies = [
-            (
-                "default",
-                get_ydl_opts(
-                    quiet=True, player_client=None, logger_instance=logger_instance
-                ),
-            ),
-            (
-                "mweb",
-                get_ydl_opts(
-                    quiet=True, player_client="mweb", logger_instance=logger_instance
-                ),
-            ),
-            (
-                "web_creator",
-                get_ydl_opts(
-                    quiet=True, player_client="web_creator", logger_instance=logger_instance
-                ),
-            ),
-            (
-                "web",
-                get_ydl_opts(
-                    quiet=True, player_client="web", logger_instance=logger_instance
-                ),
-            ),
-            (
-                "android",
-                get_ydl_opts(
-                    quiet=True, player_client="android", logger_instance=logger_instance
-                ),
-            ),
-        ]
+    if not force_playlist:
+        cached = _info_cache.get(video_url)
+        if cached and time.time() - cached[0] < _INFO_CACHE_TTL:
+            return cached[1]
 
-    # if the caller pasted a playlist link, force all strategies to treat it
-    # as such; yt-dlp otherwise often returns the first video only.
+    is_youtube = "youtube.com" in video_url or "youtu.be" in video_url
+    if not is_youtube:
+        # No-YouTube: una sola estrategia, no disparar anti-bot (429).
+        client_names = [None]
+    else:
+        client_names = [None, "mweb", "web_creator", "web", "android"]
+    strategies = [
+        (name or "default",
+         get_ydl_opts(quiet=True, player_client=name, logger_instance=logger_instance))
+        for name in client_names
+    ]
     if force_playlist:
         for _name, opts in strategies:
             opts["yes_playlist"] = True
             opts["grabber"] = True
 
-    if logger_instance and hasattr(logger_instance, "silent"):
-        logger_instance.silent = True
-
-    last_error = None
-    best_info = None
-
-    # run all strategies concurrently to reduce latency
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     def _try_strategy(name, opts):
         try:
             log_android(f"Intentando estrategia: {name}")
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
-            return name, info, None
+                return ydl.extract_info(video_url, download=False), None
         except Exception as e:
-            return name, None, str(e)
+            return None, str(e)
 
-    with ThreadPoolExecutor(max_workers=len(strategies)) as executor:
-        future_map = {
-            executor.submit(_try_strategy, n, o): (n, o) for n, o in strategies
-        }
-        for future in as_completed(future_map):
-            name, _ = future_map[future]
+    from concurrent.futures import ThreadPoolExecutor
+
+    last_error = None
+    best_info = None
+    deadline = time.time() + 150
+    if logger_instance and hasattr(logger_instance, "silent"):
+        logger_instance.silent = True
+    try:
+        for name, opts in strategies:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                last_error = last_error or "timeout global de extraccion"
+                break
+            executor = ThreadPoolExecutor(max_workers=1)
+            future = executor.submit(_try_strategy, name, opts)
             try:
-                _name, info, err = future.result()
+                info, err = future.result(timeout=min(45, remaining))
             except Exception as e:
-                err = str(e)
                 info = None
+                err = f"timeout estrategia {name}" if not future.done() else str(e)
+            finally:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:  # Python < 3.9
+                    executor.shutdown(wait=False)
 
             if err:
                 last_error = err
@@ -628,57 +628,32 @@ def extract_video_info(video_url, quiet=True, logger_instance=None):
                 continue
             if not info:
                 continue
-
-            # if any strategy returns a playlist we can use it immediately.  the
-            # previous logic treated playlists as having "format" count 0 which
-            # then caused the first video result to take precedence.  this made
-            # parallel lookup faster but accidentally returned only the first
-            # item of a playlist when one of the workers finished with a simple
-            # video result.  prefer actual playlist info over a lone video.
             if info.get("_type") == "playlist" or "entries" in info:
                 log_android(
-                    f"Estrategia {name} devolvió playlist con {len(info.get('entries', []))} entradas"
+                    f"Estrategia {name} devolvio playlist con {len(info.get('entries', []))} entradas"
                 )
-                if logger_instance and hasattr(logger_instance, "silent"):
-                    logger_instance.silent = False
                 return info
-
-            # still forced to playlist but we got a video; ignore it and
-            # continue searching for a playlist.  don't save it as best_info
-            # because a real playlist is what the caller expects.
             if force_playlist:
-                log_android(
-                    f"Estrategia {name} devolvió un video en lugar de playlist, ignorando"
-                )
+                log_android(f"Estrategia {name} devolvio video en vez de playlist, ignorando")
                 continue
-
             fmts = info.get("formats") or []
-            # yt-dlp 'android' client usually returns ~5 formats. A full web client returns > 15.
-            # We demand at least 10 formats to consider it fully successful.
-            if len(fmts) < 10:
-                log_android(
-                    f"Estrategia {name} devolvió formatos limitados ({len(fmts)}), esperando mejor opción..."
-                )
-                if best_info is None or len(fmts) > len(best_info.get("formats") or []):
-                    best_info = info
-                continue
-
-            # successful info with multiple formats
-            log_android(f"Estrategia {name} exitosa con {len(fmts)} formatos")
-            if logger_instance and hasattr(logger_instance, "silent"):
-                logger_instance.silent = False
-            return info
-
-    if best_info:
-        log_android(
-            "Ninguna estrategia devolvió múltiples formatos, usando el primero limitado"
-        )
+            # android suele traer ~5 formatos; web completo >15. Exigimos 10
+            # para darla por buena; si no, guardamos la mejor y probamos otra.
+            if len(fmts) >= 10 or len(strategies) == 1:
+                log_android(f"Estrategia {name} exitosa con {len(fmts)} formatos")
+                _info_cache[video_url] = (time.time(), info)
+                return info
+            log_android(f"Estrategia {name} formatos limitados ({len(fmts)}), probando otra...")
+            if best_info is None or len(fmts) > len(best_info.get("formats") or []):
+                best_info = info
+    finally:
         if logger_instance and hasattr(logger_instance, "silent"):
             logger_instance.silent = False
-        return best_info
 
-    if logger_instance and hasattr(logger_instance, "silent"):
-        logger_instance.silent = False
+    if best_info:
+        log_android("Ninguna estrategia devolvio multiples formatos, usando la mejor limitada")
+        _info_cache[video_url] = (time.time(), best_info)
+        return best_info
     raise Exception(f"Error extraccion: {last_error}")
 
 
@@ -701,15 +676,28 @@ class Api:
         self.activity_dir = Path(str(activity.getFilesDir()))
         self.cache_dir = Path(get_android_temp_dir())
         self.settings_file = self.activity_dir / "settings.json"
+        self._settings_lock = threading.RLock()
         self.settings = self.load_settings()
         self.ydl_logger = YdlLogger(self)
+        self._last_progress_at = 0.0
+        # Item 22: anuncios + auto-actualizacion yt-dlp (solo si el flag esta
+        # activo), en segundo plano y con retraso para que la UI ya exista.
+        for delay, fn in ((12, self._check_announcements_bg),
+                          (20, self._maybe_auto_update_ytdlp_bg)):
+            timer = threading.Timer(delay, fn)
+            timer.daemon = True
+            timer.start()
 
     def load_settings(self):
         default_settings = {
             "download_folder": str(self.default_downloads),
             "theme": "dark",
             "sponsorblock": False,
+            "autoClipboard": False,
+            "compatToggle": True,
             "backgroundDownloads": True,
+            # Item 22: flag de auto-actualizacion de yt-dlp en segundo plano.
+            "ytdlpAutoUpdate": False,
         }
         if self.settings_file.exists():
             try:
@@ -722,26 +710,49 @@ class Api:
                         settings["download_folder"] = str(self.default_downloads)
 
                     return {**default_settings, **settings}
-            except:
-                pass
+            except Exception as e:
+                # No perder el JSON corrupto en silencio: queda como respaldo.
+                log_android(f"settings.json ilegible ({e}), usando valores por defecto")
+                try:
+                    os.replace(self.settings_file,
+                               Path(str(self.settings_file) + ".corrupt"))
+                except Exception:
+                    pass
         return default_settings
 
     def save_settings(self):
-        try:
-            with open(self.settings_file, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, indent=4)
-        except:
-            pass
+        """Item 15: escritura atomica (temporal + fsync + rename) con lock;
+        varios hilos ya no pueden dejar el JSON a medias."""
+        with self._settings_lock:
+            tmp = Path(str(self.settings_file) + ".tmp")
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.settings, f, indent=4)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.settings_file)
+            except Exception as e:
+                log_android(f"No se pudieron guardar los ajustes: {e}")
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
 
     def get_settings(self):
-        return self.settings
+        with self._settings_lock:
+            return dict(self.settings)
 
     def select_download_folder(self):
+        # Item 21: la carpeta real la elige Java (ACTION_OPEN_DOCUMENT_TREE
+        # intercepta esta llamada en executeAsync); este metodo solo queda
+        # como respaldo del puente sincrono, no borrar sin tocar Java.
         return {"success": True, "path": str(self.default_downloads)}
 
     def save_download_folder(self, new_dir):
-        self.settings["download_folder"] = str(new_dir)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["download_folder"] = str(new_dir)
+            self.save_settings()
         return {"success": True}
 
     def get_downloads_folder(self):
@@ -750,29 +761,154 @@ class Api:
         return folder
 
     def save_theme(self, theme):
-        self.settings["theme"] = str(theme)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["theme"] = str(theme)
+            self.save_settings()
         return {"success": True}
 
     def save_sponsorblock(self, enabled):
-        self.settings["sponsorblock"] = bool(enabled)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["sponsorblock"] = bool(enabled)
+            self.save_settings()
         return {"success": True}
 
     def save_autoClipboard(self, enabled):
-        self.settings["autoClipboard"] = bool(enabled)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["autoClipboard"] = bool(enabled)
+            self.save_settings()
         return {"success": True}
 
     def save_compatToggle(self, enabled):
-        self.settings["compatToggle"] = bool(enabled)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["compatToggle"] = bool(enabled)
+            self.save_settings()
         return {"success": True}
 
     def save_backgroundDownloads(self, enabled):
-        self.settings["backgroundDownloads"] = bool(enabled)
-        self.save_settings()
+        with self._settings_lock:
+            self.settings["backgroundDownloads"] = bool(enabled)
+            self.save_settings()
         return {"success": True}
+
+    def save_ytdlpAutoUpdate(self, enabled):
+        """Item 22: flag UI 'Actualizar yt-dlp automaticamente' (def. apagado).
+        Requiere alta en la allowlist de Java y toggle en la UI."""
+        with self._settings_lock:
+            self.settings["ytdlpAutoUpdate"] = bool(enabled)
+            self.save_settings()
+        return {"success": True}
+
+    # --- Item 22: anuncios del Worker ---
+    def get_announcements(self):
+        """Consume GET /announcements del Worker. Requiere alta en la
+        allowlist de Java si la UI lo llama; el aviso de arranque no."""
+        try:
+            req = urllib.request.Request(
+                ANNOUNCEMENTS_ENDPOINT, headers={"User-Agent": "WaiFox-Android"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read(65536).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("respuesta no valida")
+            message = re.sub(r"<[^>]*>", "", str(data.get("message") or "")).strip()[:500]
+            min_version = str(data.get("min_version") or "").strip() or None
+            return {
+                "success": True,
+                "message": message,
+                "min_version": min_version,
+                "updated_at": data.get("updated_at"),
+                "update_required": bool(
+                    min_version
+                    and _version_tuple(min_version) > _version_tuple(CURRENT_VERSION)),
+            }
+        except Exception as e:
+            log_android(f"Anuncios no disponibles: {e}")
+            return {"success": False, "message": "", "min_version": None,
+                    "update_required": False}
+
+    def _check_announcements_bg(self):
+        try:
+            res = self.get_announcements()
+            if res.get("message"):
+                self.show_message(res["message"], "info")
+            elif res.get("update_required"):
+                self.show_message(
+                    f"Esta version ya no es compatible; actualiza a la "
+                    f"{res['min_version']} o superior.", "info")
+        except Exception as e:
+            log_android(f"Error revisando anuncios: {e}")
+
+    # --- Item 22: auto-actualizacion yt-dlp en segundo plano ---
+    def _maybe_auto_update_ytdlp_bg(self):
+        try:
+            if not self.settings.get("ytdlpAutoUpdate", False):
+                return
+            # No tocar yt-dlp mientras una descarga esta en curso: el
+            # progreso reciente lo delata; reintentar hasta ~10 min.
+            for _ in range(20):
+                if time.time() - getattr(self, "_last_progress_at", 0.0) > 90:
+                    break
+                time.sleep(30)
+            else:
+                log_android("Auto-actualizacion yt-dlp pospuesta: descarga en curso")
+                return
+            res = self.check_ytdlp_update()
+            if res and res.get("has_update"):
+                upd = self.update_ytdlp()
+                if upd.get("success"):
+                    self.show_message(
+                        f"yt-dlp actualizado a v{upd.get('new_version')}", "info")
+                else:
+                    log_android(f"Auto-actualizacion yt-dlp fallo: {upd.get('error')}")
+        except Exception as e:
+            log_android(f"Error en auto-actualizacion yt-dlp: {e}")
+
+    # --- Item 22: espacio libre antes de descargar ---
+    def _estimate_download_bytes(self, info, format_id=None, kind="video",
+                                 resolution=None):
+        fmts = (info or {}).get("formats") or []
+
+        def size(f):
+            return f.get("filesize") or f.get("filesize_approx") or 0
+
+        def is_audio(f):
+            return (f.get("vcodec") in (None, "none")
+                    and f.get("acodec") not in (None, "none"))
+
+        best_audio = max([size(f) for f in fmts if is_audio(f)] + [0])
+        if format_id is not None:
+            for f in fmts:
+                if str(f.get("format_id")) == str(format_id):
+                    total = size(f)
+                    if kind != "audio" and f.get("acodec") in (None, "none"):
+                        total += best_audio
+                    return total
+        if kind == "audio":
+            return best_audio
+        vids = [f for f in fmts if f.get("vcodec") not in (None, "none")]
+        cand = vids
+        if resolution and str(resolution).lower() != "best":
+            try:
+                res = int(resolution)
+                cand = [f for f in vids if (f.get("height") or 0) <= res] or vids
+            except (TypeError, ValueError):
+                pass
+        return max([size(f) for f in cand] + [0]) + best_audio
+
+    def _ensure_free_space(self, info, format_id=None, kind="video",
+                           resolution=None):
+        """Aviso de espacio ANTES de descargar; si no cabe, no se empieza.
+        Margen: estimado +10% +50 MB (fusion temporal); sin estimado se
+        exigen 100 MB libres. Si no se puede medir, no se bloquea."""
+        try:
+            free = shutil.disk_usage(str(self.get_downloads_folder())).free
+        except Exception:
+            return
+        needed = self._estimate_download_bytes(info, format_id, kind, resolution)
+        required = int(needed * 1.1) + 50 * 1024 * 1024 if needed else 100 * 1024 * 1024
+        if free < required:
+            raise Exception(
+                f"No space left on device: se necesitan ~{required // (1024 * 1024)} MB "
+                f"libres y quedan {free // (1024 * 1024)} MB.")
 
     def log_to_android(self, msg):
         log_android(f"[JS-UI] {msg}")
@@ -800,26 +936,29 @@ class Api:
                 latest_ver = data.get("info", {}).get("version", current_ver)
 
                 wheel_url = None
+                wheel_sha256 = None
                 upload_time = None
                 for item in data.get("urls", []):
                     fn = item.get("filename", "")
                     if fn.endswith(".whl") and ("any" in fn or "py3" in fn):
                         wheel_url = item.get("url")
+                        wheel_sha256 = (item.get("digests") or {}).get("sha256")
                         upload_time = item.get("upload_time_iso_8601", "")
                         break
-                if not wheel_url and data.get("urls"):
-                    wheel_url = data["urls"][0].get("url")
+                # Item 1: solo wheel https del CDN oficial de PyPI y con digest.
+                host = urllib.parse.urlparse(wheel_url or "").hostname
+                if host != "files.pythonhosted.org" or not wheel_sha256:
+                    wheel_url = None
+                    wheel_sha256 = None
 
-                def parse_v(v_str):
-                    return [int(x) if x.isdigit() else x for x in re.findall(r"\d+|\w+", str(v_str))]
-
-                has_update = parse_v(latest_ver) > parse_v(current_ver)
+                has_update = _version_tuple(latest_ver) > _version_tuple(current_ver)
                 return {
                     "success": True,
                     "current_version": str(current_ver),
                     "latest_version": str(latest_ver),
                     "has_update": has_update,
                     "download_url": wheel_url,
+                    "sha256": wheel_sha256,
                     "release_date": upload_time or ""
                 }
         except Exception as e:
@@ -833,9 +972,7 @@ class Api:
                     gh_data = json.loads(gh_resp.read().decode("utf-8"))
                     gh_tag = gh_data.get("tag_name", "").lstrip("v")
                     if gh_tag:
-                        def parse_v(v_str):
-                            return [int(x) if x.isdigit() else x for x in re.findall(r"\d+|\w+", str(v_str))]
-                        has_upd = parse_v(gh_tag) > parse_v(current_ver)
+                        has_upd = _version_tuple(gh_tag) > _version_tuple(current_ver)
                         return {
                             "success": True,
                             "current_version": str(current_ver),
@@ -854,13 +991,21 @@ class Api:
             }
 
     def update_ytdlp(self):
+        """Item 1: descarga verificada (SHA-256 de PyPI, host oficial),
+        extraccion anti Zip-Slip, instalacion en staging validada y swap
+        con respaldo: si algo falla, queda la version anterior funcionando."""
+        tmp_wheel = None
+        extract_tmp = None
+        staging = None
         try:
             log_android("Iniciando actualizacion de yt-dlp...")
             check_res = self.check_ytdlp_update()
             download_url = check_res.get("download_url") if check_res.get("success") else None
+            expected_sha256 = check_res.get("sha256") if check_res.get("success") else None
             target_version = check_res.get("latest_version")
 
-            if not download_url:
+            if not download_url or not expected_sha256:
+                # Sin URL+digest verificables no se instala nada (fail-closed).
                 pypi_url = "https://pypi.org/pypi/yt-dlp/json"
                 req = urllib.request.Request(pypi_url, headers={"User-Agent": "WaiFox-Android-Updater"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
@@ -870,73 +1015,123 @@ class Api:
                         fn = item.get("filename", "")
                         if fn.endswith(".whl") and ("any" in fn or "py3" in fn):
                             download_url = item.get("url")
+                            expected_sha256 = (item.get("digests") or {}).get("sha256")
                             break
-                    if not download_url and pypi_data.get("urls"):
-                        download_url = pypi_data["urls"][0].get("url")
 
-            if not download_url:
-                return {"success": False, "error": "No se pudo obtener el enlace de descarga de yt-dlp."}
+            host = urllib.parse.urlparse(download_url or "").hostname
+            if (not download_url or host != "files.pythonhosted.org"
+                    or not expected_sha256):
+                return {"success": False,
+                        "error": "No se pudo obtener un paquete de yt-dlp verificable (URL/digest de PyPI)."}
 
-            log_android(f"Descargando paquete yt-dlp desde: {download_url}")
             tmp_wheel = self.cache_dir / f"ytdlp_{uuid.uuid4().hex[:6]}.whl"
+            digest = hashlib.sha256()
+            size = 0
             req = urllib.request.Request(download_url, headers={"User-Agent": "WaiFox-Android-Updater"})
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                data = resp.read()
-                with open(tmp_wheel, "wb") as f:
-                    f.write(data)
+            with urllib.request.urlopen(req, timeout=35) as resp, open(tmp_wheel, "wb") as f:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > 64 * 1024 * 1024:
+                        raise Exception("Paquete yt-dlp demasiado grande.")
+                    digest.update(chunk)
+                    f.write(chunk)
+            if digest.hexdigest().lower() != str(expected_sha256).lower():
+                return {"success": False,
+                        "error": "La descarga de yt-dlp no coincide con el SHA-256 publicado por PyPI; no se instalo."}
+            log_android(f"Paquete yt-dlp verificado ({size} bytes). Extrayendo...")
 
-            log_android(f"Paquete yt-dlp descargado ({len(data)} bytes). Extrayendo...")
             extract_tmp = Path(tempfile.mkdtemp(prefix="ytdlp_pkg_", dir=str(self.cache_dir)))
             with zipfile.ZipFile(tmp_wheel, "r") as z:
-                z.extractall(extract_tmp)
-
-            if not (extract_tmp / "yt_dlp").exists():
+                _safe_extract_zip(z, extract_tmp)
+            if not (extract_tmp / "yt_dlp").is_dir():
                 return {"success": False, "error": "El paquete descargado no contiene el modulo yt_dlp."}
 
-            dest_dir = self.activity_dir / "ytdlp_update"
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir, ignore_errors=True)
-            dest_dir.mkdir(parents=True, exist_ok=True)
+            # Validar en staging ANTES de tocar la instalacion actual:
+            # version declarada == objetivo y sintaxis de todo el paquete.
+            version_file = extract_tmp / "yt_dlp" / "version.py"
+            declared = None
+            if version_file.exists():
+                m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']',
+                              version_file.read_text(encoding="utf-8", errors="ignore"))
+                declared = m.group(1) if m else None
+            if target_version and declared and declared != str(target_version):
+                return {"success": False,
+                        "error": f"Version inesperada en el paquete ({declared} != {target_version}); no se instalo."}
+            for py_file in (extract_tmp / "yt_dlp").rglob("*.py"):
+                compile(py_file.read_bytes(), str(py_file.name), "exec")
 
-            for item in extract_tmp.iterdir():
-                dst = dest_dir / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dst)
-                else:
-                    shutil.copy2(item, dst)
+            staging = self.activity_dir / f"ytdlp_update_new_{uuid.uuid4().hex[:6]}"
+            shutil.copytree(extract_tmp, staging)
+            dest_dir = self.activity_dir / "ytdlp_update"
+            backup_dir = self.activity_dir / "ytdlp_update_backup"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            had_previous = dest_dir.exists()
+            if had_previous:
+                os.rename(dest_dir, backup_dir)
+            try:
+                os.rename(staging, dest_dir)
+                staging = None
+            except Exception:
+                if had_previous and backup_dir.exists() and not dest_dir.exists():
+                    os.rename(backup_dir, dest_dir)
+                raise
+
+            def reload_ytdlp():
+                global yt_dlp
+                dest_str = str(dest_dir)
+                if dest_str in sys.path:
+                    sys.path.remove(dest_str)
+                sys.path.insert(0, dest_str)
+                for mod_name in [k for k in list(sys.modules)
+                                 if k == "yt_dlp" or k.startswith("yt_dlp.")]:
+                    sys.modules.pop(mod_name, None)
+                importlib.invalidate_caches()
+                import yt_dlp as fresh
+                yt_dlp = fresh
+                apply_ffmpeg_bridge()
+                version_mod = importlib.import_module("yt_dlp.version")
+                return getattr(version_mod, "__version__", None)
 
             try:
-                if tmp_wheel.exists():
-                    tmp_wheel.unlink()
-                shutil.rmtree(extract_tmp, ignore_errors=True)
-            except Exception:
-                pass
+                new_v = reload_ytdlp()
+                if not new_v or (target_version and str(new_v) != str(target_version)):
+                    raise Exception(f"yt-dlp nuevo no importa como {target_version} (quedo {new_v})")
+            except Exception as e:
+                # Rollback: fuera el nuevo, vuelve el respaldo (o el de serie).
+                log_android(f"yt-dlp nuevo invalido, restaurando anterior: {e}")
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                if backup_dir.exists():
+                    os.rename(backup_dir, dest_dir)
+                try:
+                    reload_ytdlp()
+                except Exception:
+                    pass
+                return {"success": False,
+                        "error": "La nueva version de yt-dlp no funciono y se restauro la anterior."}
 
-            dest_str = str(dest_dir)
-            if dest_str in sys.path:
-                sys.path.remove(dest_str)
-            sys.path.insert(0, dest_str)
-
-            modules_to_unload = [k for k in list(sys.modules.keys()) if k == "yt_dlp" or k.startswith("yt_dlp.")]
-            for mod_name in modules_to_unload:
-                sys.modules.pop(mod_name, None)
-
-            importlib.invalidate_caches()
-            global yt_dlp
-            import yt_dlp
-
-            apply_ffmpeg_bridge()
-
-            new_v = getattr(getattr(yt_dlp, "version", None), "__version__", target_version or "Actualizada")
+            _info_cache.clear()
             log_android(f"yt-dlp actualizado con exito a v{new_v}!")
             return {
                 "success": True,
                 "new_version": str(new_v),
-                "message": f"yt-dlp se ha actualizado correctamente a la versión {new_v}."
+                "message": f"yt-dlp se ha actualizado correctamente a la version {new_v}."
             }
         except Exception as e:
             log_android(f"Error actualizando yt-dlp: {e}\n{traceback.format_exc()}")
             return {"success": False, "error": str(e)}
+        finally:
+            for p in (tmp_wheel, extract_tmp, staging):
+                try:
+                    if p and Path(p).is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    elif p and Path(p).exists():
+                        Path(p).unlink()
+                except Exception:
+                    pass
 
     def read_clipboard(self):
         try:
@@ -959,55 +1154,53 @@ class Api:
         return {"version": CURRENT_VERSION, "channel": UPDATE_CHANNEL}
 
     def check_for_updates(self):
+        """Item 6: timeout, solo versiones MAYORES (semver) y URL de github.com."""
         try:
-            url = (
-                f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
-            )
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "YtDownloader-Updater"}
-            )
-            with urllib.request.urlopen(req) as response:
+            url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
+            req = urllib.request.Request(url, headers={"User-Agent": "WaiFox-Updater"})
+            with urllib.request.urlopen(req, timeout=10) as response:
                 data = json.loads(response.read().decode())
-                new_version = data.get("name") or data.get("tag_name")
-                if new_version:
-                    # Tags sin "v" (ej. 2.2.0); tolerar una "v" inicial.
-                    new_version = str(new_version).strip().lstrip("vV").strip()
-                if (
-                    new_version
-                    and new_version != str(CURRENT_VERSION).strip().lstrip("vV")
-                ):
-                    return {
-                        "update_available": True,
-                        "new_version": new_version,
-                        "url": data.get(
-                            "html_url",
-                            f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest",
-                        ),
-                        "changelog": data.get("body", "Sin notas de version."),
-                    }
+            new_version = data.get("tag_name") or data.get("name")
+            if new_version:
+                new_version = str(new_version).strip().lstrip("vV").strip()
+            if new_version and _version_tuple(new_version) > _version_tuple(CURRENT_VERSION):
+                html_url = str(data.get("html_url") or "")
+                parsed = urllib.parse.urlparse(html_url)
+                if parsed.scheme != "https" or parsed.hostname != "github.com":
+                    html_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest"
+                return {
+                    "update_available": True,
+                    "new_version": new_version,
+                    "url": html_url,
+                    "changelog": data.get("body", "Sin notas de version."),
+                }
             return {"update_available": False}
         except Exception as e:
             return {"update_available": False, "error": str(e)}
 
+    def cancel_download(self):
+        self._cancel_requested = True
+        return {"success": True}
+
     def update_progress(self, percent, speed_text):
+        if getattr(self, "_cancel_requested", False):
+            self._cancel_requested = False
+            raise Exception("Descarga cancelada por el usuario")
+        self._last_progress_at = time.time()
         try:
-            js = f"window.backendUpdateProgress({percent}, '{speed_text}');"
+            js = f"window.backendUpdateProgress({json.dumps(percent)}, {json.dumps(str(speed_text))});"
             self.activity.evaluateJavascriptString(js)
 
             # Enviar actualización para la notificación en Android
             title = getattr(self, "current_download_title", "WaiFox - Descargando...")
-            safe_title = str(title).replace("'", "\\'").replace('"', '\\"')
-            js_notif = f"if(window.AndroidApp && window.AndroidApp.update_notification) {{ window.AndroidApp.update_notification('{safe_title}', {percent}, '{speed_text}'); }}"
+            js_notif = f"if(window.AndroidApp && window.AndroidApp.update_notification) {{ window.AndroidApp.update_notification({json.dumps(str(title))}, {json.dumps(percent)}, {json.dumps(str(speed_text))}); }}"
             self.activity.evaluateJavascriptString(js_notif)
         except:
             pass
 
     def show_message(self, text, msg_type="info"):
         try:
-            safe_text = (
-                str(text).replace("'", "\\'").replace('"', '\\"').replace("\n", "<br>")
-            )
-            js = f"window.backendShowMessage('{safe_text}', '{msg_type}');"
+            js = f"window.backendShowMessage({json.dumps(str(text))}, {json.dumps(str(msg_type))});"
             self.activity.evaluateJavascriptString(js)
         except:
             pass
@@ -1018,8 +1211,8 @@ class Api:
             try:
                 res = self.check_ytdlp_update()
                 if res and res.get("has_update"):
-                    ver = str(res.get("latest_version") or "").replace("'", "")
-                    js = f"if(window.backendYtdlpUpdateHint) window.backendYtdlpUpdateHint('{ver}');"
+                    ver = str(res.get("latest_version") or "")
+                    js = f"if(window.backendYtdlpUpdateHint) window.backendYtdlpUpdateHint({json.dumps(ver)});"
                     self.activity.evaluateJavascriptString(js)
             except Exception as e:
                 log_android(f"Error revisando actualizacion yt-dlp tras error: {e}")
@@ -1035,7 +1228,6 @@ class Api:
             return "0 B"
         k = 1024
         sizes = ["B", "KB", "MB", "GB"]
-        import math
 
         i = int(math.floor(math.log(bytes_size) / math.log(k)))
         if i >= len(sizes):
@@ -1107,12 +1299,26 @@ class Api:
                 thumb_url = info.get('thumbnail')
 
             tmp_thumb = None
-            if thumb_url:
+            if thumb_url and str(thumb_url).startswith("https://"):
                 try:
                     tmp_thumb = self.cache_dir / f"thumb_{uuid.uuid4().hex[:8]}.jpg"
                     req = urllib.request.Request(thumb_url, headers={'User-Agent': 'Mozilla/5.0'})
                     with urllib.request.urlopen(req, timeout=10) as response:
-                        data = response.read()
+                        ctype = ""
+                        try:
+                            ctype = response.headers.get_content_type() or ""
+                        except Exception:
+                            pass
+                        if ctype and not ctype.startswith("image/"):
+                            raise Exception(f"miniatura no es imagen ({ctype})")
+                        # Limite 5 MB y magic bytes de imagen real.
+                        data = response.read(5 * 1024 * 1024 + 1)
+                        if len(data) > 5 * 1024 * 1024:
+                            raise Exception("miniatura demasiado grande")
+                        if not (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+                                or data[:4] == b"GIF8"
+                                or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")):
+                            raise Exception("miniatura con formato no reconocido")
                         with open(tmp_thumb, 'wb') as f:
                             f.write(data)
                     
@@ -1134,7 +1340,7 @@ class Api:
             ext = input_path.suffix.lower()
             temp_out = self.cache_dir / f"final_{uuid.uuid4().hex[:8]}{ext}"
 
-            log_android(f"Finalizando archivo con metadatos: {title}")
+            log_android("Finalizando archivo con metadatos")
             cmd = [ff, '-y', '-i', str(input_path)]
             
             if tmp_thumb and tmp_thumb.exists() and tmp_thumb.stat().st_size > 0:
@@ -1168,14 +1374,15 @@ class Api:
                     run_ffmpeg(cmd_simple)
                 except Exception as e_simple:
                     log_android(f"_finalize_file simple ffmpeg error: {e_simple}")
-                    if temp_out and temp_out.exists() and temp_out.stat().st_size > 0:
-                        return temp_out
+                    # temp_out puede ser parcial: nunca entregar eso como bueno.
                     return input_path
 
             if temp_out and temp_out.exists() and temp_out.stat().st_size > 0:
-                if input_path.exists():
-                    os.remove(input_path)
-                shutil.move(str(temp_out), str(input_path))
+                # Item 14: el original solo se sustituye con el reemplazo ya
+                # copiado junto al destino (rename atomico); si algo falla
+                # antes, la descarga original queda intacta.
+                _atomic_replace_file(temp_out, input_path)
+                temp_out = None
             
             # Sincronizamos con el MediaScanner de Android para que la galería se actualice 
             try:
@@ -1189,7 +1396,7 @@ class Api:
                 uri = Uri.fromFile(file_obj)
                 intent = Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri)
                 context.sendBroadcast(intent)
-                log_android(f"MediaScanner notificado para: {input_path.name}")
+                log_android("MediaScanner notificado")
             except Exception as mse:
                 log_android(f"Error notificando al MediaScanner: {mse}")
 
@@ -1203,6 +1410,11 @@ class Api:
             log_android(f"Error en _finalize_file: {e}")
             return input_path
         finally:
+            try:
+                if 'tmp_thumb' in locals() and tmp_thumb and tmp_thumb.exists():
+                    tmp_thumb.unlink()
+            except Exception:
+                pass
             if temp_out and temp_out.exists() and temp_out.stat().st_size == 0:
                 try:
                     temp_out.unlink()
@@ -1211,21 +1423,27 @@ class Api:
 
     def _get_sponsor_segments(self, video_id):
         try:
-            url = f"https://sponsor.ajay.app/api/skipSegments?videoID={video_id}"
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "YtDownloader-Android"}
-            )
-            with urllib.request.urlopen(req) as response:
-                return json.loads(response.read().decode())
-        except:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", str(video_id or "")):
+                return []
+            url = ("https://sponsor.ajay.app/api/skipSegments?videoID="
+                   + urllib.parse.quote(str(video_id), safe=""))
+            req = urllib.request.Request(url, headers={"User-Agent": "WaiFox-Android"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.loads(response.read(1024 * 1024).decode())
+            return data if isinstance(data, list) else []
+        except Exception:
             return []
 
     def _cut_sponsors(self, input_file, video_id, total_duration):
-        """Trim out sponsor segments using ffmpeg. Returns the original path (modified in
-        place) or the input on failure.
-        """
+        """Recorta segmentos SponsorBlock. Item 13: segmentos ordenados/
+        fusionados y acotados; si CUALQUIER parte falla se devuelve el
+        original intacto (antes se concatenaba el resto perdiendo trozos)."""
         tmpdir = None
+        input_file = Path(input_file)
         try:
+            if not total_duration or float(total_duration) <= 0:
+                return input_file
+            total_duration = float(total_duration)
             segs = self._get_sponsor_segments(video_id)
             if not segs:
                 return input_file
@@ -1233,198 +1451,128 @@ class Api:
             if not ff:
                 return input_file
 
-            # build list of keep intervals (start,end) excluding sponsors
-            keeps = []
-            last = 0.0
+            # Normalizar: parsear, acotar a [0, duracion], ordenar, fusionar.
+            spans = []
             for seg in segs:
-                # segments may be in ['segment'] key or start/end directly
-                if "segment" in seg and isinstance(seg["segment"], (list, tuple)):
+                if not isinstance(seg, dict):
+                    continue
+                if isinstance(seg.get("segment"), (list, tuple)) and len(seg["segment"]) == 2:
                     start, end = seg["segment"]
                 else:
-                    start = seg.get("start")
-                    end = seg.get("end")
+                    start, end = seg.get("start"), seg.get("end")
                 try:
-                    start = float(start)
-                    end = float(end)
-                except Exception:
+                    start, end = float(start), float(end)
+                except (TypeError, ValueError):
                     continue
+                start = max(0.0, min(start, total_duration))
+                end = max(0.0, min(end, total_duration))
+                if end > start:
+                    spans.append((start, end))
+            if not spans:
+                return input_file
+            spans.sort()
+            merged = [list(spans[0])]
+            for start, end in spans[1:]:
+                if start <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+
+            keeps = []
+            last = 0.0
+            for start, end in merged:
                 if start > last:
                     keeps.append((last, start))
                 last = max(last, end)
             if last < total_duration:
                 keeps.append((last, total_duration))
-
             if not keeps:
                 return input_file
 
+            ext = input_file.suffix.lower() or ".mp4"
             tmpdir = Path(tempfile.mkdtemp(prefix="sb_"))
             parts = []
-            for idx, (s, e) in enumerate(keeps):
-                outp = tmpdir / f"part{idx}.mp4"
-                cmd = [
-                    ff,
-                    "-y",
-                    "-i",
-                    str(input_file),
-                    "-ss",
-                    str(s),
-                    "-to",
-                    str(e),
-                    "-c",
-                    "copy",
-                    str(outp),
-                ]
-                try:
-                    run_ffmpeg(cmd)
-                except Exception as e:
-                    log_android(f"Error cutting part {idx}: {e}")
-                    continue
+            for idx, (seg_start, seg_end) in enumerate(keeps):
+                outp = tmpdir / f"part{idx}{ext}"
+                cmd = [ff, "-y", "-i", str(input_file),
+                       "-ss", str(seg_start), "-to", str(seg_end),
+                       "-c", "copy", str(outp)]
+                run_ffmpeg(cmd)  # si falla, excepcion -> original intacto
+                if not outp.exists() or outp.stat().st_size == 0:
+                    raise Exception(f"parte {idx} de SponsorBlock vacia")
                 parts.append(outp)
 
-            # concatenate parts
             listfile = tmpdir / "list.txt"
             with open(listfile, "w", encoding="utf-8") as lf:
                 for p in parts:
-                    lf.write(f"file '{p}'\n")
+                    lf.write("file '%s'\n" % str(p).replace("'", "'\\''"))
 
-            final = tmpdir / "cut.mp4"
-            cmd = [
-                ff,
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(listfile),
-                "-c",
-                "copy",
-                str(final),
-            ]
-            run_ffmpeg(cmd)
-
-
-            if final.exists():
-                try:
-                    input_file.unlink()
-                except:
-                    pass
-                shutil.move(str(final), str(input_file))
+            final = tmpdir / f"cut{ext}"
+            run_ffmpeg([ff, "-y", "-f", "concat", "-safe", "0",
+                        "-i", str(listfile), "-c", "copy", str(final)])
+            if not final.exists() or final.stat().st_size == 0:
+                raise Exception("concat de SponsorBlock vacio")
+            _atomic_replace_file(final, input_file)
             return input_file
         except Exception as e:
-            log_android(f"_cut_sponsors failed: {e}")
+            log_android(f"_cut_sponsors failed, se conserva el original: {e}")
             return input_file
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def _probe_video_codec(self, path):
+        """Codec de video via FFprobeKit (subprocess con /system/bin/true no
+        probaba nada: era el bug del item 2). None si no se puede saber."""
+        try:
+            from com.arthenica.ffmpegkit import FFprobeKit
+            session = FFprobeKit.executeWithArguments([
+                "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                str(path)])
+            out = ""
+            try:
+                out = str(session.getOutput() or "")
+            except Exception:
+                pass
+            if not out:
+                out = session.getAllLogsAsString() or ""
+            m = re.search(r"\b(av1|h264|hevc|vp9|vp8|mpeg4)\b", out.lower())
+            return m.group(1) if m else None
+        except Exception:
+            return None
 
     def _manual_merge(self, video_path, audio_path, output_path, ff):
-        log_android(
-            f"manual merge: video={video_path} audio={audio_path} out={output_path}"
-        )
-        vcodec = None
-        try:
-            probe = subprocess.run(
-                [
-                    ff,
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=codec_name",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(video_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            vcodec = probe.stdout.strip().lower()
-            if is_incompatible_codec(vcodec):
-                log_android(
-                    f"manual merge will transcode incompatible codec {vcodec} to h264"
-                )
-                cmd = [
-                    ff,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-i",
-                    str(audio_path),
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "23",
-                ]
-            else:
-                cmd = [
-                    ff,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-i",
-                    str(audio_path),
-                    "-c:v",
-                    "copy",
-                ]
-        except Exception as e:
-            log_android(f"failed to probe codec for manual merge: {e}")
-            cmd = [
-                ff,
-                "-y",
-                "-i",
-                str(video_path),
-                "-i",
-                str(audio_path),
-                "-c:v",
-                "copy",
+        """Item 2: antes construia el comando sin ruta de salida y lo
+        ejecutaba con subprocess sobre /system/bin/true (nunca generaba el
+        archivo). Ahora run_ffmpeg() (puente FFmpegKit) con salida, y
+        reintentos de codec si el copy falla."""
+        log_android("manual merge: intentando fusion video+audio")
+        vcodec = self._probe_video_codec(video_path)
+        transcode = ["-c:v", "libx264", "-preset", "fast", "-crf", "23"]
+        if is_incompatible_codec(vcodec or ""):
+            log_android(f"manual merge transcodifica codec incompatible {vcodec}")
+            attempts = [transcode + ["-c:a", "aac", "-b:a", "192k"]]
+        else:
+            attempts = [
+                ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"],
+                transcode + ["-c:a", "aac", "-b:a", "192k"],
+                ["-c:v", "copy", "-c:a", "mp3", "-b:a", "192k"],
             ]
-        cmd += ["-c:a", "aac", "-b:a", "192k"]
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            log_android(f"manual merge using aac failed: {e.stderr}")
-            if is_incompatible_codec(vcodec if "vcodec" in locals() else ""):
-                cmd = [
-                    ff,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-i",
-                    str(audio_path),
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "23",
-                    "-c:a",
-                    "mp3",
-                    "-b:a",
-                    "192k",
-                ]
-            else:
-                cmd = [
-                    ff,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-i",
-                    str(audio_path),
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "mp3",
-                    "-b:a",
-                    "192k",
-                ]
-            subprocess.run(cmd, check=True, capture_output=True)
-        return Path(output_path)
+        last_error = None
+        for codec_args in attempts:
+            cmd = [ff, "-y", "-i", str(video_path), "-i", str(audio_path),
+                   "-map", "0:v:0", "-map", "1:a:0"] + codec_args + [
+                   "-movflags", "+faststart", str(output_path)]
+            try:
+                run_ffmpeg(cmd)
+                if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                    return Path(output_path)
+                last_error = "salida vacia"
+            except Exception as e:
+                last_error = str(e)
+                log_android("manual merge: intento fallido, probando otro codec")
+        raise Exception(f"manual merge failed: {last_error}")
 
     def get_video_info(self, video_url):
         try:
@@ -1462,10 +1610,7 @@ class Api:
                             "3. Esperar",
                         ],
                     }
-                self._report_to_discord(
-                    "Info Extraction", video_url, "Info", error=error_msg
-                )
-                raise
+                raise  # el except externo reporta una sola vez (item 3)
 
             is_playlist = info.get("_type") == "playlist"
             if is_playlist:
@@ -1557,6 +1702,7 @@ class Api:
             )
             title = info.get("title") or "audio"
             safe_title = sanitize_filename(title)
+            self._ensure_free_space(info, format_id, kind="audio")
 
             # download raw audio to temporary location so we can run sponsorblock + metadata
             def hook(d):
@@ -1656,10 +1802,10 @@ class Api:
                 str(mp4_path),
             ]
             run_ffmpeg(cmd)
-            if mp4_path.exists():
+            if mp4_path.exists() and mp4_path.stat().st_size > 0:
                 try:
                     mkv_path.unlink()
-                except:
+                except Exception:
                     pass
                 return mp4_path
         except Exception as e:
@@ -1676,15 +1822,13 @@ class Api:
             self.update_progress(0, f"Iniciando {total} descargas...")
             d_dir = self.get_downloads_folder()
 
-            # Por defecto usar FFmpeg estable, cambiar a AV1 si es necesario
-            ff = get_ffmpeg_path(prefer_stable=True)
-            log_android(f"Using FFmpeg (stable): {ff}")
+            ff = get_ffmpeg_path()
+            log_android(f"Using FFmpeg bridge: {ff}")
 
             use_sb = self.settings.get("sponsorblock", False)
             had_error = False
             errors = []
             av1_skipped = 0
-            audio_fallback = False
             for idx, url in enumerate(urls, 1):
                 try:
                     self.update_progress(
@@ -1713,9 +1857,7 @@ class Api:
                         if video_id:
                             # Eliminar cualquier parámetro de playlist (list=)
                             clean_url = f"https://www.youtube.com/watch?v={video_id}"
-                            log_android(
-                                f"Playlist video: usando URL limpia: {clean_url}"
-                            )
+                            log_android("Playlist video: usando URL limpia del video")
                             info = extract_video_info(
                                 clean_url, quiet=False, logger_instance=self.ydl_logger
                             )
@@ -1737,14 +1879,17 @@ class Api:
                             log_android(f"AV1 detected by codec: vcodec={vc}")
                             break
 
-                    # Usar siempre FFmpeg estable
-                    ff = get_ffmpeg_path(prefer_stable=True)
-                    log_android(f"Using FFmpeg (stable): {ff}")
+                    ff = get_ffmpeg_path()
+                    log_android(f"Using FFmpeg bridge: {ff}")
 
                     v_id = info.get("id")
                     dur = info.get("duration")
                     title = info.get("title") or "video"
                     safe_title = sanitize_filename(title)
+                    self._ensure_free_space(
+                        info, None,
+                        kind="audio" if download_type == "audio" else "video",
+                        resolution=resolution)
                     out_tmpl = str(d_dir / f"{safe_title}.%(ext)s")
 
                     def hook(d):
@@ -1828,9 +1973,7 @@ class Api:
                             # INYECCIÓN NUCLEAR: Forzamos la presencia de FFmpeg en el objeto ya creado
                             try:
                                 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
-                                # Crear un diccionario de versiones que no falle
-                                v_dict = VersionDict(ffmpeg="6.1.4", ffprobe="6.1.4")
-                                
+
                                 # Instalar un post-procesador de FFmpeg falso si no existe
                                 if not any(isinstance(pp, FFmpegPostProcessor) for pp in ydl._postprocessors.get('video_ext', [])):
                                     from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
@@ -1904,9 +2047,7 @@ class Api:
                                 with yt_dlp.YoutubeDL(opts_fallback) as ydl:
                                     di = ydl.extract_info(download_url, download=True)
                                     produced = Path(ydl.prepare_filename(di))
-                                    log_android(
-                                        f"Best format fallback successful: {produced}"
-                                    )
+                                    log_android("Best format fallback successful")
                             except Exception as fmt_err:
                                 log_android(
                                     f"Best format fallback failed: {fmt_err}, trying format 18..."
@@ -1966,8 +2107,6 @@ class Api:
                         if resolution
                         else download_type
                     )
-                    if "fallback_audio" in locals() and fallback_audio:
-                        fmt_info += " [audio fallback]"
 
                     self._report_to_discord(
                         title,
@@ -2003,8 +2142,6 @@ class Api:
                 result = {"success": True}
             if av1_skipped:
                 result["skipped_av1"] = av1_skipped
-            if audio_fallback:
-                result["audio_fallback"] = True
             return result
         except Exception as e:
             self._report_to_discord(
@@ -2025,6 +2162,7 @@ class Api:
             title = info.get("title") or "video"
             self.current_download_title = title
             safe_title = sanitize_filename(title)
+            self._ensure_free_space(info, format_id)
             # diagnostic: show which ffmpeg binary/library we will invoke
             ff = get_ffmpeg_path()
             log_android(f"download_direct using ffmpeg at {ff}")
@@ -2079,7 +2217,7 @@ class Api:
                 ydl_opts["postprocessor_args"]["ffmpeg"].extend(
                     ["-c:v", "libx264", "-preset", "fast", "-crf", "23"]
                 )
-            log_android(f"download_direct ydl_opts: {ydl_opts}")
+            log_android(f"download_direct formato={ydl_opts.get('format')} merge={ydl_opts.get('merge_output_format')}")
             attempted_mkv = False
             file = None
             try:
@@ -2207,6 +2345,7 @@ class Api:
                 return self._error_result("Sin audio")
             audios.sort(key=lambda x: x.get("abr") or 0, reverse=True)
             audio_id = audios[0]["format_id"]
+            self._ensure_free_space(info, video_format_id)
             tmpdir = Path(tempfile.mkdtemp(prefix="yt_m_"))
 
             def make_hook(key):
@@ -2268,13 +2407,12 @@ class Api:
             )
             if not vf or not af:
                 log_android(
-                    f"start_merge: missing video or audio file; vf={vf}, af={af}, tmpdir listing={[str(x) for x in tmpdir.iterdir()]}"
+                    f"start_merge: falta video o audio (vf={bool(vf)}, af={bool(af)}, "
+                    f"archivos={len(list(tmpdir.iterdir()))})"
                 )
                 return self._error_result("Error descarga")
             if vf.suffix.lower() in (".jpg", ".jpeg", ".webp", ".png"):
-                log_android(
-                    f"start_merge: selected video file looks like an image: {vf}"
-                )
+                log_android("start_merge: el archivo de video parece una imagen")
             out = self.get_downloads_folder() / f"{safe_title}.mp4"
             count = 1
             while out.exists():

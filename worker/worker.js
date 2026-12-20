@@ -40,6 +40,16 @@ export default {
         error_type: String(b.error_type || "?").slice(0, 80),
         error_message: String(b.error_message || "").slice(0, 500),
       }; // cualquier otro campo (titulo, URL) se descarta a proposito
+      if (env.COUNTER) {
+        // Guarda los ultimos 50 reportes para poder revisarlos despues.
+        // Solo campos limpios + fecha; sin endpoint publico de lectura.
+        try {
+          const prev = JSON.parse(await env.COUNTER.get("reports") || "[]");
+          const list = Array.isArray(prev) ? prev : [];
+          list.push({ timestamp: new Date().toISOString(), ...clean });
+          await env.COUNTER.put("reports", JSON.stringify(list.slice(-50)));
+        } catch { /* si KV falla, el reporte sigue a Discord igual */ }
+      }
       if (env.DISCORD_WEBHOOK_URL) {
         await fetch(env.DISCORD_WEBHOOK_URL, {
           method: "POST", headers: { "Content-Type": "application/json" },

@@ -23,7 +23,7 @@ Pega el enlace, elige calidad y listo. Sin cuentas, sin vueltas.
 2. Ábrelo en tu teléfono y acepta instalar aplicaciones de esta fuente si Android te lo pide.
 3. Pega un enlace y a descargar.
 
-Requiere Android 7.0 o superior.
+Requiere Android 8.0 o superior.
 
 ## Una nota rápida
 
